@@ -1,31 +1,39 @@
 {
  "meta": {
   "tool": "cce-code-health",
-  "version": "0.3.0",
+  "version": "0.4.1.dev51+g5c15fd946",
   "backends": {
    "complexipy": "8.3.0",
    "lizard": "1.26.0"
   },
   "profile": "python@0",
   "profiles": {
-   "cpp": "cpp@1"
+   "cpp": "cpp@2"
   },
-  "config": "trial:.codehealth/config.toml",
-  "repo": "pnm-ratchet",
-  "ref": "3f646ed38564ee9e4002410df68d4406f1becda9",
+  "config": "86e7655801f2524b58ba6940db6c055ce2dd0f18:.codehealth/config.toml",
+  "repo": "pnm-cpp2",
+  "ref": "86e7655801f2524b58ba6940db6c055ce2dd0f18",
   "schema": 1
  },
  "totals": {
   "files": 12,
   "functions": 175,
   "nloc": 3133,
-  "debt": 243.0,
-  "debt_per_kloc": 77.56,
+  "debt": 216.25,
+  "debt_per_kloc": 69.02,
   "health": 7.39,
   "functions_with_debt": 34,
   "brain_functions": 0,
   "file_smells": 0,
-  "errors": 0
+  "errors": 0,
+  "headline": {
+   "score": 7.15,
+   "debt": 216.25,
+   "fn_nloc": 2479,
+   "debt_per_kloc": 87.23,
+   "k": 260.0,
+   "exclude_zones": []
+  }
  },
  "files": {
   "packaging/pnm_init.py": {
@@ -523,7 +531,7 @@
    "path": "src/pore_extraction.hpp",
    "nloc": 391,
    "error": null,
-   "debt": 18.0,
+   "debt": 16.5,
    "file_smells": [],
    "dup_fraction": 0.0,
    "dup_lines": 0,
@@ -631,7 +639,7 @@
      "ccn": 2,
      "nesting": 1,
      "params": 3,
-     "captures": 3,
+     "captures": 2,
      "debt": 0,
      "debt_parts": {},
      "brain": false,
@@ -647,7 +655,7 @@
      "ccn": 2,
      "nesting": 1,
      "params": 3,
-     "captures": 1,
+     "captures": 0,
      "debt": 0,
      "debt_parts": {},
      "brain": false,
@@ -663,7 +671,7 @@
      "ccn": 3,
      "nesting": 1,
      "params": 1,
-     "captures": 5,
+     "captures": 4,
      "debt": 0,
      "debt_parts": {},
      "brain": false,
@@ -771,11 +779,11 @@
      "nesting": 1,
      "params": 12,
      "captures": 0,
-     "debt": 18.0,
+     "debt": 16.5,
      "debt_parts": {
       "ccn": 2.0,
       "nloc": 9.0,
-      "params": 7.0
+      "params": 5.5
      },
      "brain": false,
      "zone": "host"
@@ -901,7 +909,7 @@
    "path": "src/pore_extraction_mpi.hpp",
    "nloc": 805,
    "error": null,
-   "debt": 60.5,
+   "debt": 58.25,
    "file_smells": [],
    "dup_fraction": 0.035,
    "dup_lines": 28,
@@ -1022,7 +1030,7 @@
      "ccn": 1,
      "nesting": 0,
      "params": 3,
-     "captures": 2,
+     "captures": 3,
      "debt": 0,
      "debt_parts": {},
      "brain": false,
@@ -1246,7 +1254,7 @@
      "ccn": 1,
      "nesting": 0,
      "params": 1,
-     "captures": 2,
+     "captures": 1,
      "debt": 0,
      "debt_parts": {},
      "brain": false,
@@ -1310,7 +1318,7 @@
      "ccn": 2,
      "nesting": 1,
      "params": 3,
-     "captures": 6,
+     "captures": 5,
      "debt": 0,
      "debt_parts": {},
      "brain": false,
@@ -1326,7 +1334,7 @@
      "ccn": 3,
      "nesting": 1,
      "params": 3,
-     "captures": 6,
+     "captures": 5,
      "debt": 0,
      "debt_parts": {},
      "brain": false,
@@ -1359,11 +1367,11 @@
      "nesting": 2,
      "params": 13,
      "captures": 0,
-     "debt": 29.8,
+     "debt": 27.55,
      "debt_parts": {
       "ccn": 4.0,
       "nloc": 17.8,
-      "params": 8.0
+      "params": 5.75
      },
      "brain": false,
      "zone": "host"
@@ -1425,7 +1433,7 @@
      "ccn": 1,
      "nesting": 0,
      "params": 1,
-     "captures": 3,
+     "captures": 2,
      "debt": 0,
      "debt_parts": {},
      "brain": false,
@@ -1508,7 +1516,7 @@
      "ccn": 1,
      "nesting": 0,
      "params": 1,
-     "captures": 2,
+     "captures": 1,
      "debt": 0,
      "debt_parts": {},
      "brain": false,
@@ -1541,7 +1549,7 @@
    "path": "src/pore_kernels.hpp",
    "nloc": 949,
    "error": null,
-   "debt": 150.5,
+   "debt": 127.5,
    "file_smells": [],
    "dup_fraction": 0.0,
    "dup_lines": 0,
@@ -2028,9 +2036,9 @@
      "nesting": 2,
      "params": 11,
      "captures": 0,
-     "debt": 6.0,
+     "debt": 5.25,
      "debt_parts": {
-      "params": 6.0
+      "params": 5.25
      },
      "brain": false,
      "zone": "device"
@@ -2062,7 +2070,7 @@
      "nloc": 18,
      "ccn": 8,
      "nesting": 2,
-     "params": 2,
+     "params": 3,
      "captures": 0,
      "debt": 0,
      "debt_parts": {},
@@ -2508,9 +2516,9 @@
      "nesting": 0,
      "params": 11,
      "captures": 0,
-     "debt": 6.0,
+     "debt": 5.25,
      "debt_parts": {
-      "params": 6.0
+      "params": 5.25
      },
      "brain": false,
      "zone": "device"
@@ -2752,11 +2760,11 @@
      "nloc": 15,
      "ccn": 5,
      "nesting": 2,
-     "params": 9,
+     "params": 10,
      "captures": 0,
-     "debt": 4.0,
+     "debt": 5.0,
      "debt_parts": {
-      "params": 4.0
+      "params": 5.0
      },
      "brain": false,
      "zone": "device"
@@ -2771,9 +2779,9 @@
      "nesting": 0,
      "params": 28,
      "captures": 0,
-     "debt": 23.0,
+     "debt": 9.5,
      "debt_parts": {
-      "params": 23.0
+      "params": 9.5
      },
      "brain": false,
      "zone": "device"
@@ -2807,9 +2815,9 @@
      "nesting": 0,
      "params": 14,
      "captures": 0,
-     "debt": 9.0,
+     "debt": 6.0,
      "debt_parts": {
-      "params": 9.0
+      "params": 6.0
      },
      "brain": false,
      "zone": "device"
@@ -2876,9 +2884,9 @@
      "nesting": 1,
      "params": 15,
      "captures": 0,
-     "debt": 10.0,
+     "debt": 6.25,
      "debt_parts": {
-      "params": 10.0
+      "params": 6.25
      },
      "brain": false,
      "zone": "device"
@@ -2893,9 +2901,9 @@
      "nesting": 1,
      "params": 13,
      "captures": 0,
-     "debt": 8.0,
+     "debt": 5.75,
      "debt_parts": {
-      "params": 8.0
+      "params": 5.75
      },
      "brain": false,
      "zone": "device"
@@ -2996,33 +3004,36 @@
    "nloc": 901,
    "health": 9.63,
    "file_smells": 0,
-   "errors": 0
+   "errors": 0,
+   "score": 8.86
   },
   "device": {
    "functions": 123,
    "fn_nloc": 1092,
-   "debt": 167.5,
-   "debt_per_kloc": 153.39,
+   "debt": 144.5,
+   "debt_per_kloc": 132.33,
    "functions_with_debt": 29,
    "brain_functions": 0,
    "files": 1,
    "nloc": 949,
    "health": 5.1,
    "file_smells": 0,
-   "errors": 0
+   "errors": 0,
+   "score": 6.01
   },
   "host": {
    "functions": 27,
    "fn_nloc": 943,
-   "debt": 61.5,
-   "debt_per_kloc": 65.22,
+   "debt": 57.75,
+   "debt_per_kloc": 61.24,
    "functions_with_debt": 4,
    "brain_functions": 0,
    "files": 4,
    "nloc": 1283,
    "health": 7.5,
    "file_smells": 0,
-   "errors": 0
+   "errors": 0,
+   "score": 7.9
   }
  }
 }
