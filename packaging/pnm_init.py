@@ -33,6 +33,7 @@ so pore centres and radii are float32 in the input unit system); the network-flo
 """
 
 from ._pnm import *  # noqa: F401,F403
+from ._pnm import _morse  # noqa: F401  (private stage API)
 
 # The installed distribution's metadata (pyproject.toml) is the single source of truth for the version;
 # a build-tree import (PYTHONPATH=<build>) has no metadata and reports "0+unknown".

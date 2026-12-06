@@ -154,6 +154,66 @@ def check_momentum(tag, net, sdf_xyz, symmetric, on_axis=None):
     check(f"{tag} throat energy fluxes cancel globally", abs(out.sum()) <= 1e-12 * power.sum(),
           f"|sum net outflow| / sum power = {abs(out.sum()) / power.sum():.2e}")
 
+def check_junction(tag, net, sdf_xyz, symmetric):
+    """The junction-law outputs (docs/network_solve.md, gate G1 (a)-(d)).
+
+    (a) on the mirror-symmetric chain (`symmetric`), every PLANAR throat (|n| = 1: a tube
+        cross-section) has a vanishing flux moment, |M1_t| <= 1e-12 |q_t| r_t, r_t = sqrt(A_t/pi);
+    (b) the legs reproduce throat_dp_mean's drive term: dp_mean = P_a - P_b + f.(leg0 - leg1)
+        (P = pore_mean_pressure, f = -grad_p) to <= 1e-12 max|dp_mean|;
+    (c) pore_gyration_zyx equals a numpy recomputation (two-pass central moment about the
+        cells' own mean, integer min-image about the voxel of the pore's centre — a chamber
+        pore spans ~half the box, so the anchor must be the pore's own) from
+        extract_pore_network's pores + segmentation + the SDF, to <= 1e-12 of max|G|;
+    (d) 0 < throat_inscribed_radius <= min(R_a, R_b)(1 + 1e-6), R = the pore radii."""
+    th = np.asarray(net["throats"]) - 1
+    q = np.asarray(net["throat_flow"])
+    At = np.asarray(net["throat_area"])
+    M1 = np.asarray(net["throat_flux_moment_zyx"])
+    leg = np.asarray(net["throat_leg_zyx"])
+    if symmetric:
+        nrm = np.linalg.norm(np.asarray(net["throat_normal_zyx"]), axis=1)
+        planar = np.abs(nrm - 1.0) < 1e-12
+        rt = np.sqrt(At / np.pi)
+        ratio = np.linalg.norm(M1, axis=1) / (np.abs(q) * rt)
+        check(f"{tag} (a) flux moment ~ 0 on planar throats of the symmetric tube",
+              bool(planar.any() and np.all(ratio[planar] <= 1e-12)),
+              f"{int(planar.sum())} planar, max |M1|/(|q| r_t) = {np.max(ratio[planar]):.2e}")
+    P = np.asarray(net["pore_mean_pressure"])
+    f = np.array([0.0, 0.0, FX])
+    dpm = np.asarray(net["throat_dp_mean"])
+    rec = P[th[:, 0]] - P[th[:, 1]] + (leg[:, 0] - leg[:, 1]) @ f
+    dev = np.max(np.abs(dpm - rec)) / np.max(np.abs(dpm))
+    check(f"{tag} (b) legs reproduce throat_dp_mean", dev <= 1e-12,
+          f"max |dp_mean - (P_a - P_b + f.dx)| / max|dp_mean| = {dev:.2e}")
+    sdf_zyx = np.ascontiguousarray(sdf_xyz.T, dtype=np.float32)
+    epores, seg, _ = pnm.extract_pore_network(sdf_zyx, [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])
+    ctr = {}  # label -> centre voxel (z, y, x); extract_pore_network returns pores unordered
+    for po in epores:
+        v = np.array([round(po.z), round(po.y), round(po.x)]) % np.array(sdf_zyx.shape)
+        ctr[int(seg[tuple(v)])] = v
+    seg = np.asarray(seg).reshape(sdf_zyx.shape)
+    G = np.asarray(net["pore_gyration_zyx"])
+    shp = np.array(sdf_zyx.shape)
+    Gn = np.zeros_like(G)
+    for k in range(len(net["pores"])):
+        cells = np.argwhere((seg == k + 1) & (sdf_zyx > 0)).astype(np.int64)  # (z, y, x)
+        off = cells - ctr[k + 1]
+        off = (off + shp // 2) % shp - shp // 2
+        dd = off - off.mean(axis=0)
+        S = dd.T @ dd  # h = 1
+        Gn[k] = [S[0, 0], S[0, 1], S[0, 2], S[1, 1], S[1, 2], S[2, 2]]
+    devG = np.max(np.abs(G - Gn)) / np.max(np.abs(Gn))
+    check(f"{tag} (c) pore_gyration_zyx = numpy recomputation", devG <= 1e-12,
+          f"max |G - G_numpy| / max|G| = {devG:.2e}")
+    ri = np.asarray(net["throat_inscribed_radius"])
+    R = np.array([po.radius for po in net["pores"]], np.float64)
+    Rmin = np.minimum(R[th[:, 0]], R[th[:, 1]])
+    check(f"{tag} (d) 0 < inscribed radius <= min(R_a, R_b)",
+          bool(np.all(ri > 0) and np.all(ri <= Rmin * (1 + 1e-6))),
+          f"min r_ins {ri.min():.4f}, max r_ins/min(R_a,R_b) {np.max(ri / Rmin):.6f}")
+
+
 check("steady plane flux", plane_dev < 1e-6, f"max deviation {plane_dev:.2e}")
 # Watershed topology: the chambers + the wrap tube segment (the mid-tube plateau drains into the
 # chamber basins — only the wrap segment keeps a gid-seam peak). A single loop: #throats == #pores.
@@ -167,6 +227,7 @@ check("throat flux = DNS flux", np.abs(np.abs(Q) - abs(F)).max() < 1e-3 * abs(F)
 check("Q, dp sign-consistent (g>0)", bool(np.all(Q * dp > 0)),
       f"signs: {np.sign(Q*dp).astype(int).tolist()}")
 check_momentum("case1", net, sdf, symmetric=True)
+check_junction("case1", net, sdf, symmetric=True)
 
 # ================= case 2: asymmetric chamber lattice (a genuine network) ======================
 # 4 chambers in a 2x2 (y,z) arrangement, connected along x by tubes of DIFFERENT radii through
@@ -212,6 +273,7 @@ check("case2 g>0 on all throats", bool(np.all(Q2 * dp2 > 0)),
 # column carrying that column's full flux: sum |Q| = 3 * F_total
 check("case2 total flux", abs(np.abs(Q2).sum() / 3.0 - abs(F2)) < 1e-2 * abs(F2),
       f"sum|Q|/3 = {np.abs(Q2).sum()/3.0:.4e} vs F = {F2:.4e}")
+check_junction("case2", net2, sdf2, symmetric=False)
 
 # ================= case 3: ghost-cell IBM variant (set_ghost_projection) =======================
 # Same chamber-tube chain, solved with the directional ghost-cell projection. The projection
@@ -325,6 +387,7 @@ check("case4 wrap throats carry F", bool(np.all(np.abs(np.abs(Q4[wrapT]) - abs(F
 check("case4 g>0 on all throats", bool(np.all(Q4 * dp4 > 0)),
       f"signs: {np.sign(Q4*dp4).astype(int).tolist()}")
 check_momentum("case4", net4, sdf4, symmetric=False, on_axis=wrapT)
+check_junction("case4", net4, sdf4, symmetric=False)
 
 print("PASS" if fails == 0 else f"FAIL ({fails})")
 del s  # release the solver's device Views BEFORE interpreter exit (flow's finalize contract)

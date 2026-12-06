@@ -33,7 +33,10 @@ is pure C++. Part of the peclet suite (see `../CLAUDE.md` and `../docs/` for sui
   five float64 arrays + the momentum/volume extension: `throat_momentum_flux_zyx`,
   `throat_kinetic_energy_flux`, `throat_pressure_work_flux`, `throat_normal_zyx`, `throat_centroid_zyx`, `throat_dp_mean`,
   `pore_volume`, `pore_mean_pressure`, `pore_mean_kinetic_energy`, `pore_mean_velocity_zyx`,
-  `pore_volume_centroid_zyx`), and under `PECLET_PNM_MPI` `mpi_block` (→ `(offset_zyx, shape_zyx)`, two
+  `pore_volume_centroid_zyx`; + the junction-law outputs of `docs/network_solve.md`:
+  `throat_flux_moment_zyx`, `throat_leg_zyx` (M,2,3), `throat_area_moment_zyx` (M,6),
+  `throat_inscribed_radius`, `pore_gyration_zyx` (N,6) — integer-anchored offsets, `ext` slots
+  8..19 of `throatFlux`, int64 second moments in `poreVolume`), and under `PECLET_PNM_MPI` `mpi_block` (→ `(offset_zyx, shape_zyx)`, two
   int 3-tuples in VOXELS — not the physical `origin_zyx`) + `extract_pore_network_mpi` /
   `extract_network_flow_mpi`. The host vectors are moved into capsule-owned NumPy arrays
   (`vector_to_ndarray`, core's zero-copy bridge) — never `std::vector` → `list` boxing
@@ -44,6 +47,30 @@ is pure C++. Part of the peclet suite (see `../CLAUDE.md` and `../docs/` for sui
   `extract_topology_gpu(shape=)` was removed at 1.0.0 (the `_gpu` suffix was a CUDA-era leftover).
   Precision: float32 SDF + geometry kernels, `origin_zyx`/`spacing_zyx` narrowed double→float32,
   float64 MAC fields in the network-flow extraction.
+- `junction_law.hpp` + `network_solve.hpp` — `namespace pnm::jl` / `pnm::netsolve`: the junction-law
+  network solve of `docs/network_solve.md` (element-condensed
+  Newton, stop rule + line search), single rank, on the device; binding
+  `solve_network_flow(network, coefficients, rho, mu, grad_p_zyx, ...)` + `NetworkFlowState.adjoint`.
+  The law values use cancellation-free forms (listed in the header). Per-pore dense blocks (Cholesky factor, condensed Y_p) at offsets Σk²; the
+  throat system K Π = b by Jacobi PCG, stopped (design C.9) on the flux-unit defect
+  `max|b − KΠ| ≤ 1e-12·Q_ref,k` (`Q_ref,k = max(max|q_k|, max|δq_{k−1}|)`), confirmed on the true
+  residual (≤ 3 restarts), relative 2-norm test only without a scale (cold k = 0, adjoint); cap
+  `max(1000, ⌈10√M⌉)` iterations. Non-finite reductions (line-search trial energies included) and
+  `pᵀKp ≤ 0` throw; max reductions map NaN to +inf. **Determinism contract (C.9):** no atomics,
+  every per-pore sum in ∂p order; bitwise run-to-run for a fixed backend, device model, host thread
+  count / team size and rank count; different thread counts agree to ≤ 1e-13 in
+  `max|Δq|/max|q|` (Sum-reduction trees differ). Every kernel runs on OWNED ranges (pores
+  `[0,N_own)`, throats `[0,M_own)`, SpMV CSR `[0,J_own)`) and communicates through a `NetworkComm`
+  of callables (AndersonComm pattern; empty = one rank, proved bitwise inert). Not an extraction
+  stage, so NOT in `pore_kernels.hpp`.
+- `network_solve_mpi.hpp` (`PECLET_PNM_MPI`) — the distributed solve (see `docs/network_solve.md`):
+  local graph `[owned | ghost]` (pore → peak-voxel ORB owner `poreOwners`, throat → owner
+  of a_t), exchange lists built once by core's NBX, host-staged halos that move RAW values into the
+  slots the unchanged kernels read (forward Π/δq/q on ghost throats, reverse half-edge y/a/z/R/diag Y,
+  forward m/π on ghost pores) — so every per-item value is the single-rank one and only the global
+  reductions reorder (sums in rank order via Allgather). np 1 == single rank bitwise; np 2/4 ≤ 2e-12.
+  Outputs global on every rank. Binding: PROVISIONAL `_pnm._solve_network_flow_mpi(..., pore_owner=)`
+  until the peak-voxel input of the public `solve_network_flow_mpi` is decided.
 - `sdf_reader.{h,cpp}` — pure-C++ VTI (VTK ImageData) reader, backend-free.
 - `pore_extraction.hpp` also holds **`extract_network_flow_k`** (binding `extract_network_flow`):
   throat flow rates + pore-center pressures from a peclet.flow MAC field — the method from the
@@ -60,8 +87,13 @@ is pure C++. Part of the peclet suite (see `../CLAUDE.md` and `../docs/` for sui
   view (`kThroatExt`); u_vec = normal MAC value + tangentials as the plain mean
   of the 4 nearest staggered faces (`faceVelocity`). `poreVolume` sums per WATERSHED SEGMENT
   (seg; == the flow basin on fluid cells) over sdf > 0 cells (no cell volume fraction is passed
-  in): count, p, ½|u_c|², u_c, and the INTEGER min-image offset from the peak voxel — count and
-  centroid are exact integer sums, hence bitwise across decompositions; the rest are atomic-order
+  in): count, p, ½|u_c|², u_c, and the INTEGER offset from the peak voxel — count and
+  centroid are exact integer sums, hence bitwise across decompositions. MOMENT FRAME:
+  those cell offsets, and the throat face offsets, are UNWRAPPED BY CONNECTIVITY (pore: from its
+  peak over its fluid cells; patch: from its lower pore's frame over its faces; level-synchronous
+  sweeps, the film-attachment pattern) — a min-image about the peak split any pore/patch reaching
+  L/2 from it; a box-wrapping one keeps the old min-image frame, flagged in
+  `throat_frame_status`/`pore_frame_status` (kernels::kFrame* bits); the rest are atomic-order
   close (~1e-15). Host finishers `throatExtras`/`poreVolumeStats` are shared by both pipelines;
   `throat_dp_mean` reuses the two-leg dp with the volume centroids. Vector outputs are flat
   z-y-x (`*_zyx`, (count,3) in Python). Centroids are reported in the image frame of their
@@ -124,7 +156,7 @@ cmake -S . -B build_dev -DCMAKE_PREFIX_PATH=$PWD/../extern/install/nvidia-cuda \
   -DPECLET_PNM_MPI=ON -DPECLET_PNM_BUILD_TESTS=ON \
   -DMPIEXEC_EXECUTABLE=/usr/bin/mpirun          # FORCE mpirun — ParaView's mpiexec runs singletons
 cmake --build build_dev -j
-OMP_NUM_THREADS=4 OMP_PROC_BIND=false ctest --test-dir build_dev --output-on-failure   # 9 tests
+OMP_NUM_THREADS=4 OMP_PROC_BIND=false ctest --test-dir build_dev --output-on-failure   # 14 tests
 ```
 - `pnm_single_rank` (`tests/kokkos/test_pnm.cpp`): the extraction contract on synthetic SDFs with
   hand-derived exact counts — one spherical pore (1 pore, radius R at the integer centre, no
@@ -133,6 +165,27 @@ OMP_NUM_THREADS=4 OMP_PROC_BIND=false ctest --test-dir build_dev --output-on-fai
   two runs bitwise equal, origin/spacing mapping, empty input.
 - `pnm_python_smoke` (`tests/python/test_smoke.py`): the same contracts through the binding
   (catches an (Nz,Ny,Nx)/z-y-x convention slip).
+- `pnm_python_frame` (`tests/python/test_frame.py`): the moment frame — a 22-cell bar
+  pore in a 32-cell box (patch longer than L/2): area/flux moments, centroids, gyration and legs
+  EXACT; a box-wrapping slab keeps the old frame with status 1|4. The MPI side (bar fixture,
+  statuses bitwise at np 1/2/4) is the `labels_bar_fully_open` config of `pnm_flow_mpi_np*`.
+- `pnm_python_labels` (`tests/python/test_labels.py`): the `labels=` entry of
+  `extract_network_flow` (`docs/network_solve.md`) — pnm's own ascent labels (rebuilt in
+  numpy) reproduce the default dict bitwise at one host thread (atomic keys ≤ 1e-13 on GPU);
+  merged labels anchor at the largest-(sdf, gid) cell; out-of-contract labels raise. The MPI
+  side (np 1/2/4, labels bitwise, arrays ≤ 1e-13) is in `pnm_flow_mpi_np*`.
+- `pnm_netsolve` (`tests/python/test_netsolve.py`): the single-rank junction-law solve
+  `solve_network_flow` (`docs/network_solve.md`) against the reference oracle on a
+  stored fixture (`tests/data/netsolve_fixture.npz`, written by the reference
+  implementation's fixture script: 3×3×3 periodic lattice + diagonals, a parallel throat, a dead
+  end, a non-wrapping pair, an isolated pore; random v2 coefficients, P1 and P2, two drives):
+  q ≤ 1e-10, U ≤ 1e-12, Newton ±1, adjoint ≤ 1e-9 (G6.1/G6.5-small), three solves bitwise equal
+  (G6.2-small), NaN at k_p = 0, the output gauge, bad coefficient dicts raise.
+- `pnm_netsolve_mpi_np{1,2,4}` (`tests/python/test_netsolve_mpi.py`, only with `PECLET_PNM_MPI`):
+  the distributed solve vs the single-rank one on the same fixture, partitions "blocks" and
+  "scattered": q ≤ 1e-10, U ≤ 1e-12, Newton ±1, adjoint ≤ 1e-9, identical on every rank, 3 repeats
+  bitwise, np 1 bitwise to the single-rank solve. Slow (minutes) at np 4 with many OpenMP threads per
+  rank on a loaded host: keep `OMP_NUM_THREADS` ≤ 4.
 - `pnm_python_packing_ring` (`tests/python/test_packing_ring.py`): the 7199-pore / 53020-connection
   gate on `../flow/data/packing_ring.vti`. The file is suite data, not in this repo: the script
   exits 77 (`SKIP_RETURN_CODE`) when it is absent and ctest reports **Skipped**, never a silent

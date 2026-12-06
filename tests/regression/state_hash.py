@@ -14,7 +14,8 @@ consistency, and the gate only needs reproducibility.
 Hashed, per entry path: the pores as an (N, 4) float64 array [x, y, z, radius] sorted by
 (z, y, x) (extract_pores returns device-completion order), the segmentation as int32 bytes,
 the connections as an (M, 2) int32 array in the returned order, and every array of the
-network-flow dict (pores in label order, throats (M, 2) int32, the five float64 arrays).
+network-flow dict (pores in label order, throats (M, 2) int32, the five float64 arrays, and the
+five junction-law arrays of docs/network_solve.md).
 A refactor of the bindings or the kernels must reproduce every line of this output bitwise
 (QUALITY_PLAN §6: "a byte-comparison of the outputs against the pre-refactor build, not just
 a green battery"). Hashes recorded at each gate live in the commit messages.
@@ -112,6 +113,20 @@ def report_network(tag, net):
     for k in ("pore_pressure", "pore_residual", "throat_flow", "throat_area", "throat_dp"):
         assert isinstance(net[k], np.ndarray) and net[k].dtype == np.float64  # NEWAPI
         print(f"{tag + '.' + k:<44}{sha(np.asarray(net[k], np.float64))}")
+    # junction-law outputs (docs/network_solve.md; the lines above
+    # are the pre-existing gate and must not change)
+    for k, shp in (("throat_flux_moment_zyx", (-1, 3)), ("throat_leg_zyx", (-1, 2, 3)),
+                   ("throat_area_moment_zyx", (-1, 6)), ("throat_inscribed_radius", (-1,)),
+                   ("pore_gyration_zyx", (-1, 6))):
+        assert isinstance(net[k], np.ndarray) and net[k].dtype == np.float64
+        assert net[k].reshape(shp).shape == net[k].shape
+        print(f"{tag + '.' + k:<44}{sha(np.asarray(net[k], np.float64))}")
+    # film ties: the faces shared by >= 2
+    # core patches; a case without them must reproduce every line above
+    if "throat_tie_faces" in net:
+        tt = np.asarray(net["throat_tie_faces"])
+        assert tt.dtype == np.int32 and tt.shape == (len(th),)
+        print(f"{tag + '.throat_tie_faces':<44}{sha(tt)}  ties={int(net['num_tie_faces'])}")
 
 
 def run_case(tag, sdf, origin_zyx, spacing_zyx, grad_p_zyx):

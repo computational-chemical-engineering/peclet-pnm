@@ -625,6 +625,8 @@ inline MpiPoreNetwork extract_pore_network_mpi(const std::vector<float>& sdf_loc
   return out;
 }
 
+#include "pore_extraction_mpi_flow.hpp"
+
 // ---- distributed network flow: throat flow rates + pore pressures from a MAC field ------------
 // The distributed counterpart of extract_network_flow_k (see pore_extraction.hpp for the method).
 // Composes with the validated distributed segmentation: runs extract_pore_network_mpi for the
@@ -637,12 +639,18 @@ inline MpiPoreNetwork extract_pore_network_mpi(const std::vector<float>& sdf_loc
 // peak) is allgathered. EVERY rank returns the identical global network. Bit-exact to the
 // single-rank extract_network_flow_k up to float-sum ordering (atomics) and the CUDA
 // FMA-contraction wobble on pore centroids.
+// `labels_local` (optional; this rank's inner block, flat x-fastest; pores 1..N, 0 = none):
+// the distributed segmentation is SKIPPED and every downstream stage runs on the supplied
+// labels (flow basin of every cell, pore segment on the fluid cells), exactly as the single-rank
+// extract_network_flow_k(..., &labels). Pore anchors = per label the cell with the largest
+// (sdf, gid), reduced globally. Collective throws on a block-size mismatch, a negative label, or a
+// label in 1..N that no cell carries.
 inline NetworkFlow extract_network_flow_mpi(
     const std::vector<float>& sdf_local, std::array<int, 3> gdims, std::array<float, 3> origin,
     std::array<float, 3> spacing, const std::vector<double>& u_h, const std::vector<double>& v_h,
     const std::vector<double>& w_h, const std::vector<double>& p_h, const std::vector<double>& ox_h,
     const std::vector<double>& oy_h, const std::vector<double>& oz_h, std::array<double, 3> grad_p,
-    MPI_Comm comm) {
+    MPI_Comm comm, const std::vector<int>* labels_local = nullptr, bool face_table = false) {
   namespace dm = detail_mpi;
   namespace kn = kernels;
   using peclet::core::View;
@@ -650,8 +658,11 @@ inline NetworkFlow extract_network_flow_mpi(
   using peclet::core::halo::GridHaloTopology;
   NetworkFlow out;
 
-  // 1. distributed segmentation (validated pipeline) -> this rank's dense labels
-  MpiPoreNetwork base = extract_pore_network_mpi(sdf_local, gdims, origin, spacing, comm);
+  // 1. distributed segmentation (validated pipeline) -> this rank's dense labels (or the supplied
+  // labels: checked collectively below, once the block size is known)
+  MpiPoreNetwork base;
+  if (!labels_local)
+    base = extract_pore_network_mpi(sdf_local, gdims, origin, spacing, comm);
 
   int rank = 0, nranks = 1;
   MPI_Comm_rank(comm, &rank);
@@ -671,17 +682,18 @@ inline NetworkFlow extract_network_flow_mpi(
   haloD.init(topo);
 
   const BlockGeo geo = dm::blockGeoOf(topo, gdims, G);
-  const BlockGeo g = geo;
   const std::size_t nInner = geo.numOwned();
   const std::size_t nExt = geo.numExt();
   Exec space;
   using R1 = kn::R1;
-  const auto inner = kn::ownedRange(space, geo);
+
+  checkLabelsBlockSize(labels_local, nInner, comm);
 
   // 2. stage sdf / seg / fields onto the extended block + exchange
   View<float> sdfE = dm::stageInner(space, geo, sdf_local, "nf::mpi::f");
   haloF.exchange(sdfE);
-  View<int> segE = dm::stageInner(space, geo, base.seg, "nf::mpi::s");
+  View<int> segE =
+      dm::stageInner(space, geo, labels_local ? *labels_local : base.seg, "nf::mpi::s");
   haloS.exchange(segE);
   auto stageD = [&](const std::vector<double>& h, bool required) {
     if (h.empty())
@@ -693,30 +705,42 @@ inline NetworkFlow extract_network_flow_mpi(
   View<double> uE = stageD(u_h, true), vE = stageD(v_h, true), wE = stageD(w_h, true);
   const bool hasOpen = !ox_h.empty();
   View<double> oxE = stageD(ox_h, false), oyE = stageD(oy_h, false), ozE = stageD(oz_h, false);
+  const kn::FaceOpenness<View<double>> openE{oxE, oyE, ozE, hasOpen};
 
   // 3. flow-basin labels for EVERY cell: propagate the LABEL along the steepest-ascent forest.
   // State per cell (Index field): finalized = -(label+1) (label 0 = enclosed solid basin, no
   // pore); pending = the in-block gid currently held. Pore cells finalize immediately with their
   // own seg label; solid maxima finalize as 0; everything else chases, adopting only finalized
   // ghost values (never storing an out-of-block gid).
-  View<Index> labWork("pnm::nfmpi::labWork", nExt);
-  {
-    Kokkos::deep_copy(labWork, Index(-1));  // ghosts: "finalized, label 0" until exchanged
-    kn::forestInit(
-        space, geo, sdfE, labWork, KOKKOS_LAMBDA(Index ci) { return sdfE(ci) <= 0.0f; },
-        KOKKOS_LAMBDA(Index ci, Index) { return -(Index(segE(ci)) + 1); },  // pore: own label
-        KOKKOS_LAMBDA(Index, Index) { return Index(-1); });  // solid max: label 0 (excluded)
-    dm::resolveToFixpoint(space, geo, haloI, labWork, comm, "flow-basin resolution");
+  View<int> flowLab;
+  if (labels_local) {
+    // supplied labels: they ARE the flow basins of every cell (segE, ghosts exchanged)
+    int mn = kn::minLabel(space, geo, segE), gmn = 0;
+    MPI_Allreduce(&mn, &gmn, 1, MPI_INT, MPI_MIN, comm);
+    if (gmn < 0)
+      throw std::runtime_error("labels: negative label " + std::to_string(gmn) +
+                               " (pores are 1..N, 0 = none)");
+    flowLab = segE;
+  } else {
+    View<Index> labWork("pnm::nfmpi::labWork", nExt);
+    {
+      Kokkos::deep_copy(labWork, Index(-1));  // ghosts: "finalized, label 0" until exchanged
+      kn::forestInit(
+          space, geo, sdfE, labWork, KOKKOS_LAMBDA(Index ci) { return sdfE(ci) <= 0.0f; },
+          KOKKOS_LAMBDA(Index ci, Index) { return -(Index(segE(ci)) + 1); },  // pore: own label
+          KOKKOS_LAMBDA(Index, Index) { return Index(-1); });  // solid max: label 0 (excluded)
+      dm::resolveToFixpoint(space, geo, haloI, labWork, comm, "flow-basin resolution");
+    }
+    flowLab = View<int>("pnm::nfmpi::flowLab", nExt);
+    Kokkos::parallel_for(
+        "pnm::nfmpi::basin_label", R1(space, 0, nExt),
+        KOKKOS_LAMBDA(std::size_t e) { flowLab(e) = int(-labWork(e) - 1); });
+    space.fence();
+    haloS.exchange(flowLab);
   }
-  View<int> flowLab("pnm::nfmpi::flowLab", nExt);
-  Kokkos::parallel_for(
-      "pnm::nfmpi::basin_label", R1(space, 0, nExt),
-      KOKKOS_LAMBDA(std::size_t e) { flowLab(e) = int(-labWork(e) - 1); });
-  space.fence();
-  haloS.exchange(flowLab);
 
-  // 4. global pore list: each owned basin peak emits (id, Pore, trilinear pressure). The 2x2x2
-  // interpolation cube around a peak can reach 2 cells out, so p gets its own g=2 halo.
+  // 4. global pore list: each owned basin peak emits (id, Pore, trilinear pressure), allgathered
+  // (poreListMpi: p on its own g=2 halo for the trilinear interpolation)
   int np = 0;
   {
     const int npLoc = kn::maxLabel(space, geo, segE);
@@ -725,256 +749,90 @@ inline NetworkFlow extract_network_flow_mpi(
   if (np == 0)
     return out;
 
-  GridHaloTopology<3> topo2;
-  topo2.buildTopology(dec, rank, 2, {true, true, true}, comm);
-  GridHalo<double> haloP2;
-  haloP2.init(topo2);
-  const BlockGeo g2 = dm::blockGeoOf(topo2, gdims, 2);
-  View<double> pE2 = dm::stageInner(space, g2, p_h, "pnm::nfmpi::pE2");
-  haloP2.exchange(pE2);
+  // supplied labels: the global anchor gid per label (largest (sdf, gid)), two MAX reductions
+  const bool useAnchors = labels_local != nullptr;
+  View<Index> anchorGid = labelAnchorGids(useAnchors, np, space, geo, segE, sdfE, comm);
 
-  std::vector<PoreRec> recs;
-  {
-    Kokkos::View<PoreRec*, Mem> buf("pnm::nfmpi::precs", nInner ? nInner : 1);
-    Kokkos::View<int, Mem> cnt("pnm::nfmpi::pcnt");
-    Kokkos::deep_copy(cnt, 0);
-    const float oxo = origin[0], oyo = origin[1], ozo = origin[2];
-    const float sx = spacing[0], sy = spacing[1], sz = spacing[2];
-    const BlockGeo gg = g2;
-    Kokkos::parallel_for(
-        "pnm::nfmpi::pores", inner, KOKKOS_LAMBDA(int ix, int iy, int iz) {
-          const int lx = ix + 1, ly = iy + 1, lz = iz + 1;
-          const Index ci = g.cell(lx, ly, lz);
-          const float cv = sdfE(ci);
-          if (cv <= 0.0f)
-            return;
-          if (!kn::isPeak(g, sdfE, lx, ly, lz, cv, g.gid(lx, ly, lz)))
-            return;
-          PoreRec rec;
-          rec.id = segE(ci);
-          g.gcoord(lx, ly, lz, rec.pgx, rec.pgy, rec.pgz);
-          rec.po = kn::poreAt(g, sdfE, lx, ly, lz, oxo, oyo, ozo, sx, sy, sz);
-          // trilinear p at the refined position: base cells are within peak +- 2 (g2 ring)
-          const double gp3[3] = {(rec.po.x - oxo) / sx, (rec.po.y - oyo) / sy,
-                                 (rec.po.z - ozo) / sz};
-          rec.press = kn::trilinear(gg, pE2, gp3);
-          const int s0 = Kokkos::atomic_fetch_add(&cnt(), 1);
-          buf(s0) = rec;
-        });
-    space.fence();
-    recs = downloadN(buf, std::size_t(readScalar(cnt)));
-  }
-  auto allRecs = dm::allgatherv(recs, comm);
-  out.pores.resize(np);
-  out.pore_pressure.assign(np, 0.0);
-  std::vector<double> ancX(np), ancY(np), ancZ(np);  // peak-voxel min-image anchors
-  std::vector<int> pkx(np), pky(np), pkz(np);        // ... and their integer global coords
-  for (const auto& r0 : allRecs) {
-    out.pores[r0.id - 1] = r0.po;
-    out.pore_pressure[r0.id - 1] = r0.press;
-    pkx[r0.id - 1] = r0.pgx;
-    pky[r0.id - 1] = r0.pgy;
-    pkz[r0.id - 1] = r0.pgz;
-    ancX[r0.id - 1] = origin[0] + r0.pgx * double(spacing[0]);
-    ancY[r0.id - 1] = origin[1] + r0.pgy * double(spacing[1]);
-    ancZ[r0.id - 1] = origin[2] + r0.pgz * double(spacing[2]);
-  }
-  View<double> ancXD("pnm::nfmpi::ancX", np), ancYD("pnm::nfmpi::ancY", np),
-      ancZD("pnm::nfmpi::ancZ", np);
-  uploadVec(ancX, ancXD);
-  uploadVec(ancY, ancYD);
-  uploadVec(ancZ, ancZD);
+  const FlowBlockMpi blk{dec, rank, gdims, origin, spacing, geo, space, haloI, comm};
+  PoreAnchorsMpi pa = poreListMpi(blk, segE, sdfE, anchorGid, np, p_h, out);
+  const kn::CoordColumns panc{pa.ancX, pa.ancY, pa.ancZ};
 
-  // 5. per-patch throats: distributed CCL over the interface faces. Local union-find on owned
-  // faces (fid = 3*gid(cell)+d, same identity/adjacency as single-rank), per-component min fid,
-  // then ONE global merge of the cross-block face-adjacency graph — the marker-CCL recipe. The
-  // patch root (min global fid) is decomposition-independent, so the throat list matches the
-  // single-rank order exactly.
-  const std::size_t nfL = 3 * nInner;
-  Kokkos::View<Index*, Mem> faceLab("pnm::nfmpi::faceLab", nfL);  // final: patch label (min fid)
-  kn::ThroatSlots slots;
-  constexpr Index kSent = kn::kSent;  // film awaiting attachment
-  {
-    Kokkos::View<int*, Mem> parent("pnm::nfmpi::fparent", nfL);
-    Kokkos::View<Index*, Mem> fpairL("pnm::nfmpi::fpairL", nfL);
-    Kokkos::View<char*, Mem> fcoreL("pnm::nfmpi::fcoreL", nfL);
-    Kokkos::View<int, Mem> changed("pnm::nfmpi::fch");
-    Kokkos::View<Index*, Mem> mg("pnm::nfmpi::fmg", nfL);  // component root -> min global fid
-    auto rootOf = KOKKOS_LAMBDA(int p) {
-      return mg(p);
-    };
-    // per-direction extended fields of the face labels / pair keys: exchanged so a boundary face
-    // can see its ghost-side neighbours (the marker CCL exchanges one cell field; a face field is
-    // three of them)
-    View<Index> flabE[3], fpairE[3];
-    for (int d = 0; d < 3; ++d) {
-      flabE[d] = View<Index>("pnm::nfmpi::flabE", nExt);
-      fpairE[d] = View<Index>("pnm::nfmpi::fpairE", nExt);
-      Kokkos::deep_copy(flabE[d], Index(-1));
-      Kokkos::deep_copy(fpairE[d], Index(-1));
-    }
-    const kn::SplitFaces<View<Index>> nbLab{flabE[0], flabE[1], flabE[2]};
-    const kn::SplitFaces<View<Index>> nbPair{fpairE[0], fpairE[1], fpairE[2]};
-    // scatter the owned face labels of direction d (all attached labels, or only the faces
-    // parent >= 0 — the tier currently being merged) and exchange
-    auto scatterLabels = [&](bool byParent) {
-      for (int d = 0; d < 3; ++d) {
-        auto fl = flabE[d];
-        const int dd0 = d;
-        Kokkos::parallel_for(
-            "pnm::nfmpi::face_scatter", inner, KOKKOS_LAMBDA(int ix, int iy, int iz) {
-              const Index f = 3 * g.owned(ix, iy, iz) + dd0;
-              const Index lbl = faceLab(f);
-              const bool take = byParent ? (parent(f) >= 0) : (lbl >= 0 && lbl < kSent);
-              fl(g.cell(ix + 1, iy + 1, iz + 1)) = take ? lbl : Index(-1);
-            });
-        space.fence();
-        haloI.exchange(flabE[d]);
-      }
-    };
-    // cross-block adjacency pairs (owned face with parent >= 0 vs ghost-cell face of the same
-    // pair), then ONE global merge applied to the owned labels of that tier
-    const std::int64_t maxbp = std::int64_t(nInner) * 8 + 1024;
-    Kokkos::View<Index*, Mem> bpairs("pnm::nfmpi::fbp", std::size_t(2 * maxbp));
-    Kokkos::View<int, Mem> bcnt("pnm::nfmpi::fbpcnt");
-    auto boundaryMerge = [&]() {
-      Kokkos::deep_copy(bcnt, 0);
-      Kokkos::parallel_for(
-          "pnm::nfmpi::face_bpairs", inner, KOKKOS_LAMBDA(int ix, int iy, int iz) {
-            if (!g.onSurface(ix, iy, iz))
-              return;  // only faces within one cell of a block face can touch a ghost face
-            const Index o = g.owned(ix, iy, iz);
-            for (int d = 0; d < 3; ++d) {
-              if (parent(3 * o + d) < 0)
-                continue;  // this tier's faces only
-              const Index myl = faceLab(3 * o + d);
-              const Index pk = fpairL(3 * o + d);
-              for (int dz = -1; dz <= 1; ++dz)
-                for (int dy = -1; dy <= 1; ++dy)
-                  for (int dx = -1; dx <= 1; ++dx) {
-                    if (g.inOwned(ix + dx, iy + dy, iz + dz))
-                      continue;
-                    const Index e2 = g.cell(ix + 1 + dx, iy + 1 + dy, iz + 1 + dz);
-                    for (int d2 = 0; d2 < 3; ++d2) {
-                      const Index ol = nbLab(e2, d2);
-                      if (ol < 0 || ol == myl)
-                        continue;
-                      if (nbPair(e2, d2) != pk)
-                        continue;
-                      if (!kn::facesAdjacent(dx, dy, dz, d, d2))
-                        continue;
-                      const int s0 = Kokkos::atomic_fetch_add(&bcnt(), 1);
-                      if (s0 < maxbp) {
-                        bpairs(2 * s0) = myl < ol ? myl : ol;
-                        bpairs(2 * s0 + 1) = myl < ol ? ol : myl;
-                      }
-                    }
-                  }
-            }
-          });
-      space.fence();
-      const auto loc =
-          dm::localPairs(bpairs, std::size_t(std::min<std::int64_t>(readScalar(bcnt), maxbp)));
-      const dm::MergeRemap merge = dm::globalMerge(loc, comm);
-      dm::applyRemap(
-          space, merge, faceLab, nfL, KOKKOS_LAMBDA(std::size_t f) { return parent(f) >= 0; });
-    };
-    // one local CCL tier: fixpoint over the faces with parent >= 0, then their min global fid
-    auto cclTier = [&]() {
-      kn::cclFixpoint(space, parent, nfL, changed,
-                      [&]() { kn::faceMerge(space, geo, parent, fpairL, changed); });
-      Kokkos::deep_copy(mg, Index(0x7fffffffffffffffLL));
-      kn::faceMinGid(space, geo, parent, mg);
-    };
-
-    // interface predicate + CORE tier (both cells fluid-centered — see single-rank rationale)
-    kn::faceInit(space, geo, flowLab, sdfE, oxE, oyE, ozE, hasOpen, fcoreL, parent, fpairL);
-    cclTier();
-    kn::faceLabelCore(space, nfL, parent, fpairL, faceLab, rootOf);
-    // pair keys onto the extended fields (once) + the core labels, exchange, boundary merge
-    for (int d = 0; d < 3; ++d) {
-      auto fq = fpairE[d];
-      const int dd0 = d;
-      Kokkos::parallel_for(
-          "pnm::nfmpi::pair_scatter", inner, KOKKOS_LAMBDA(int ix, int iy, int iz) {
-            fq(g.cell(ix + 1, iy + 1, iz + 1)) = fpairL(3 * g.owned(ix, iy, iz) + dd0);
-          });
-      space.fence();
-      haloI.exchange(fpairE[d]);
-    }
-    scatterLabels(false);
-    boundaryMerge();
-    // film attachment: min reachable core-patch label, propagated through films across ranks
-    // (scatter+exchange the current labels each sweep; Jacobi min => deterministic fixpoint)
-    {
-      int rounds2 = 0;
-      for (;;) {
-        scatterLabels(false);
-        Kokkos::deep_copy(changed, 0);
-        kn::filmAttachSweep(space, geo, faceLab, fpairL, fcoreL, nbLab, nbPair, changed);
-        if (!dm::allreduceMaxInt(readScalar(changed), comm))
-          break;
-        if (++rounds2 > 100000) {
-          // collective: the round count and the Allreduce'd stop are identical on every rank
-          throw std::runtime_error("[pnm::mpi] film attachment did not converge");
-        }
-      }
-    }
-    // leftover films (no core patch reachable anywhere): own patches — local CCL + one boundary
-    // merge, exactly like the core tier but restricted to still-kSent faces
-    kn::leftoverInit(space, nfL, faceLab, parent);
-    cclTier();
-    kn::faceLabelLeftover(space, nfL, parent, faceLab, rootOf);
-    scatterLabels(true);
-    boundaryMerge();
-    // global unique (patch root, pair) -> throat list, ordered by (pair, root fid)
-    {
-      auto flabH = downloadN(faceLab, nfL);
-      auto fpairH = downloadN(fpairL, nfL);
-      std::vector<std::pair<Index, Index>> locR;  // (root, pair)
-      for (std::size_t f = 0; f < nfL; ++f)
-        if (flabH[f] >= 0)
-          locR.push_back({flabH[f], fpairH[f]});
-      dm::sortUnique(locR);
-      auto allR = dm::allgatherv(locR, comm);
-      dm::sortUnique(allR);
-      slots = kn::throatSlots(std::move(allR));
-    }
-  }
+  // 5. per-patch throats (distributed CCL over the interface faces, film attachment)
+  PatchesMpi pt = interfacePatchesMpi(blk, flowLab, sdfE, openE);
+  const kn::FaceLabels<Kokkos::View<Index*, Mem>, Kokkos::View<Index*, Mem>> faceLabs{pt.faceLab,
+                                                                                      pt.ftie};
+  const kn::ThroatSlots& slots = pt.slots;
   out.throats = slots.throats;
   const std::size_t nt = out.throats.size();
   Kokkos::View<Index*, Mem> keyD("pnm::nfmpi::keys", nt);
   Kokkos::View<int*, Mem> slotD("pnm::nfmpi::slots", nt);
   uploadVec(slots.keySorted, keyD);
   uploadVec(slots.slotOf, slotD);
+  const kn::ThroatSlotsView<decltype(keyD), decltype(slotD)> slotsD{keyD, slotD, nt};
 
   // 6. rank-local accumulation over owned +faces, then a global sum-reduce
   std::vector<double> Qh(nt, 0.0), Ah(nt, 0.0), Cxh(nt, 0.0), Cyh(nt, 0.0), Czh(nt, 0.0),
-      Rh(np, 0.0), Eh(kn::kThroatExt * nt, 0.0), Vh(std::size_t(kn::kPoreVol) * np, 0.0);
+      Rh(np, 0.0), Eh(kn::kThroatExt * nt, 0.0), Vh(std::size_t(kn::kPoreVol) * np, 0.0),
+      RIh(nt, 0.0);
+  const kn::CoordColumns tcen{Cxh, Cyh, Czh};
+  std::vector<std::int64_t> Gh(std::size_t(kn::kPoreGyr) * np, 0);
+  std::vector<int> TSh, PSh;  // moment-frame status (already global)
+  std::vector<int> TTh;       // film-tie faces per throat
+  long long NTh = 0;
   {
     View<double> Q("pnm::nfmpi::Q", nt), A("pnm::nfmpi::A", nt), Cx("pnm::nfmpi::Cx", nt),
         Cy("pnm::nfmpi::Cy", nt), Cz("pnm::nfmpi::Cz", nt), resid("pnm::nfmpi::res", np),
-        ext("pnm::nfmpi::ext", kn::kThroatExt * nt);
+        ext("pnm::nfmpi::ext", kn::kThroatExt * nt), rins("pnm::nfmpi::rins", nt);
+    Kokkos::deep_copy(rins, -Kokkos::Experimental::infinity_v<double>);
+    // the peak-voxel anchors as integer global coords (throat moments, pore volume sums)
+    Kokkos::View<int*, Mem> pkXD("pnm::nfmpi::pkX", np), pkYD("pnm::nfmpi::pkY", np),
+        pkZD("pnm::nfmpi::pkZ", np);
+    uploadVec(pa.pkx, pkXD);
+    uploadVec(pa.pky, pkYD);
+    uploadVec(pa.pkz, pkZD);
+    const kn::PeakVoxels<Kokkos::View<int*, Mem>> pkD{pkXD, pkYD, pkZD};
+    // moment frames (pore_kernels.hpp "moment frame"), level-synchronous across ranks
+    const FramesMpi fr = momentFramesMpi(blk, pt, segE, sdfE, flowLab, slotsD, pkD, np);
+    const Kokkos::View<Index*, Mem>& foff = fr.foff;
+    const Kokkos::View<int*, Mem>&pstat = fr.pstat, &tstat = fr.tstat;
+    const View<Index>& poffE = fr.poffE;
     // p on the exchanged g=1 block: the face pressure reads the +d neighbour (may be a ghost)
     View<double> pE = stageD(p_h, true);
-    kn::throatFlux(space, geo, flowLab, uE, vE, wE, pE, oxE, oyE, ozE, hasOpen, faceLab, keyD,
-                   slotD, nt, ancXD, ancYD, ancZD, origin, spacing, gdims, Q, A, Cx, Cy, Cz, resid,
-                   ext);
+    const kn::MacField<View<double>> macE{uE, vE, wE, pE};
+    kn::throatFlux(space, geo, flowLab, sdfE, macE, openE, faceLabs, slotsD, pa.ancXD, pa.ancYD,
+                   pa.ancZD, pkD, foff, tstat, origin, spacing, gdims, Q, A, Cx, Cy, Cz, resid, ext,
+                   rins);
     // per-pore volume sums over the owned fluid cells of each watershed segment (u_c reaches
     // +1, inside the exchanged uE/vE/wE ring)
     View<double> pvol("pnm::nfmpi::pvol", std::size_t(kn::kPoreVol) * np);
-    {
-      Kokkos::View<int*, Mem> pkXD("pnm::nfmpi::pkX", np), pkYD("pnm::nfmpi::pkY", np),
-          pkZD("pnm::nfmpi::pkZ", np);
-      uploadVec(pkx, pkXD);
-      uploadVec(pky, pkYD);
-      uploadVec(pkz, pkZD);
-      kn::poreVolume(space, geo, segE, sdfE, uE, vE, wE, pE, pkXD, pkYD, pkZD, np, gdims, pvol);
+    Kokkos::View<std::int64_t*, Mem> pgyr("pnm::nfmpi::pgyr", std::size_t(kn::kPoreGyr) * np);
+    kn::poreVolume(space, geo, segE, sdfE, macE, poffE, np, pvol, pgyr);
+    TSh = downloadN(tstat, nt);
+    PSh = downloadN(pstat, std::size_t(np));
+    {  // film-tie counters: owned faces, summed over the ranks
+      Kokkos::View<int*, Mem> tcount("pnm::nfmpi::tie_count", nt);
+      Kokkos::View<int, Mem> ntie("pnm::nfmpi::tie_total");
+      kn::throatTieFaces(space, geo, faceLabs, slotsD, tcount, ntie);
+      auto loc = downloadN(tcount, nt);
+      TTh.assign(nt, 0);
+      MPI_Allreduce(loc.data(), TTh.data(), int(nt), MPI_INT, MPI_SUM, comm);
+      long long lt = readScalar(ntie);
+      MPI_Allreduce(&lt, &NTh, 1, MPI_LONG_LONG, MPI_SUM, comm);
+    }
+    if (face_table) {  // read-only; this rank's owned faces, global fids and slots
+      out.has_face_table = true;
+      kn::patchFaceTable(space, geo, faceLabs, slotsD, out.face_fid, out.face_patch, out.face_mult);
     }
     auto red = [&](const View<double>& d, std::vector<double>& h) {
       auto loc = downloadN(d, h.size());
       MPI_Allreduce(loc.data(), h.data(), int(h.size()), MPI_DOUBLE, MPI_SUM, comm);
     };
+    {  // order-independent reductions: the inscribed-radius max, the exact integer moments
+      auto loc = downloadN(rins, nt);
+      MPI_Allreduce(loc.data(), RIh.data(), int(nt), MPI_DOUBLE, MPI_MAX, comm);
+      auto gl = downloadN(pgyr, Gh.size());
+      MPI_Allreduce(gl.data(), Gh.data(), int(Gh.size()), MPI_INT64_T, MPI_SUM, comm);
+    }
     red(Q, Qh);
     red(A, Ah);
     red(Cx, Cxh);
@@ -989,17 +847,21 @@ inline NetworkFlow extract_network_flow_mpi(
   out.pore_residual = Rh;
 
   // 7. dp: identical on every rank (throat-anchored two-leg min-image, as single-rank)
-  out.throat_dp =
-      kn::throatPressureDrops(out.throats, out.pores, out.pore_pressure, out.throat_area, Cxh, Cyh,
-                              Czh, ancX, ancY, ancZ, spacing, gdims, grad_p);
+  out.throat_dp = kn::throatPressureDrops(out.throats, out.pores, out.pore_pressure,
+                                          out.throat_area, tcen, panc, spacing, gdims, grad_p);
 
   // 8. the momentum / volume extension: the same host finishers as single-rank
-  auto ps = kn::poreVolumeStats(Vh, np, spacing, ancX, ancY, ancZ);
-  auto dpMean =
-      kn::throatPressureDrops(out.throats, ps.cx, ps.cy, ps.cz, ps.mean_pressure, out.throat_area,
-                              Cxh, Cyh, Czh, ancX, ancY, ancZ, spacing, gdims, grad_p);
-  auto te = kn::throatExtras(out.throats, Eh, out.throat_area, Cxh, Cyh, Czh, ancX, ancY, ancZ);
-  assignExtras(out, std::move(te), std::move(ps), std::move(dpMean));
+  auto ps = kn::poreVolumeStats(Vh, Gh, np, spacing, panc);
+  const kn::CoordColumns ppos{ps.cx, ps.cy, ps.cz};
+  auto dpMean = kn::throatPressureDrops(out.throats, ppos, ps.mean_pressure, out.throat_area, tcen,
+                                        panc, spacing, gdims, grad_p);
+  auto te = kn::throatExtras(out.throats, Eh, out.throat_area, out.throat_flow, tcen, panc);
+  auto legs = kn::throatLegs(out.throats, ppos, Eh, out.throat_area, tcen, panc, spacing, gdims);
+  assignExtras(out, std::move(te), std::move(ps), std::move(dpMean), std::move(legs),
+               std::move(RIh));
+  assignFrameStatus(out, TSh, PSh);
+  out.throat_tie_faces = std::move(TTh);
+  out.num_tie_faces = NTh;
   return out;
 }
 

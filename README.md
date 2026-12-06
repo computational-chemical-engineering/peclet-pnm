@@ -114,6 +114,14 @@ net["pore_mean_pressure"]          # (N,)  volume mean of the periodic p
 net["pore_mean_kinetic_energy"]    # (N,)  volume mean of ½|u_c|² (u_c: cell-centred velocity)
 net["pore_mean_velocity_zyx"]      # (N,3) volume mean of u_c
 net["pore_volume_centroid_zyx"]    # (N,3) image of the pore's peak voxel
+# junction-law extension (docs/network_solve.md; symmetric tensors (count,6) in the
+# order zz, zy, zx, yy, yx, xx; offsets integer-anchored on the peak voxel)
+net["throat_flux_moment_zyx"]      # (M,3) sum o·A·(x_f - c_t)(u·n), oriented as throat_flow
+net["throat_leg_zyx"]              # (M,2,3) c_t - X_a, c_t - X_b (X = volume centroids);
+                                   #   leg[:,0] - leg[:,1] = throat_dp_mean's drive leg
+net["throat_area_moment_zyx"]      # (M,6) sum o·A·(x_f - c_t)(x_f - c_t)^T
+net["throat_inscribed_radius"]     # (M,)  max over the throat's faces of (sdf_i + sdf_j)/2
+net["pore_gyration_zyx"]           # (N,6) sum h³ (x_c - X_p)(x_c - X_p)^T over the fluid cells
 ```
 
 The face-centre velocity `u_vec` of a throat face takes the MAC value for the normal component

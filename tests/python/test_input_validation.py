@@ -7,12 +7,14 @@ the parameter, and a valid call still returns what it returned before.
 
 origin_zyx and spacing_zyx are narrowed to float32 before the kernels, so they are checked as
 float32 (1e39 is not finite there, 1e-50 is not > 0). origin_zyx is a coordinate: finite only, any
-sign. The SDF values themselves are not scanned. extract_network_flow(_mpi) are outside this
-round (owned by paper A7's branch) and are not covered here.
+sign. The SDF values themselves are not scanned. extract_network_flow(_mpi) check their grid and
+grad_p_zyx before the segmentation branch, so the same rules hold for segmentation="morse";
+solve_network_flow checks grad_p_zyx, rho, mu, box_volume and the throat labels.
 
 Run: PYTHONPATH=<build> python -m pytest -q tests/python/test_input_validation.py
 """
 import math
+import os
 import re
 
 import numpy as np
@@ -172,3 +174,119 @@ def test_mpi_block_accepts():
 def test_extract_pore_network_mpi_refuses_global_shape(shape, param):
     _raises(lambda: pnm.extract_pore_network_mpi(_sdf(), shape, O, S),
             f"extract_pore_network_mpi: {param} must be")
+
+
+# --- extract_network_flow(_mpi): grid, grad_p_zyx and (MPI) global grid ---------------------
+
+BAD_GRAD_P = [([0.0, 0.0], "grad_p_zyx"), ([], "grad_p_zyx"), ([0.0] * 4, "grad_p_zyx"),
+              ([NAN, 0.0, 0.0], "grad_p_zyx[0]"), ([0.0, INF, 0.0], "grad_p_zyx[1]"),
+              ([0.0, 0.0, -INF], "grad_p_zyx[2]")]
+
+
+def _mac():
+    """Zero MAC fields u, v, w, p on the grid of _sdf()."""
+    return [np.zeros((N, N, N)) for _ in range(4)]
+
+
+FLOW_FUNCS = {"extract_network_flow": lambda o, s, g, **kw: pnm.extract_network_flow(
+    _sdf(), o, s, *_mac(), grad_p_zyx=g, **kw)}
+if HAS_MPI:
+    FLOW_FUNCS["extract_network_flow_mpi"] = lambda o, s, g, **kw: pnm.extract_network_flow_mpi(
+        _sdf(), [N, N, N], o, s, *_mac(), grad_p_zyx=g, **kw)
+
+
+@pytest.mark.parametrize("name", sorted(FLOW_FUNCS))
+@pytest.mark.parametrize("origin, param", BAD_ORIGIN)
+def test_network_flow_refuses_origin(name, origin, param):
+    _raises(lambda: FLOW_FUNCS[name](origin, S, O), f"{name}: {param} must be")
+
+
+@pytest.mark.parametrize("name", sorted(FLOW_FUNCS))
+@pytest.mark.parametrize("spacing, param", BAD_SPACING)
+def test_network_flow_refuses_spacing(name, spacing, param):
+    _raises(lambda: FLOW_FUNCS[name](O, spacing, O), f"{name}: {param} must be")
+
+
+@pytest.mark.parametrize("name", sorted(FLOW_FUNCS))
+@pytest.mark.parametrize("grad_p, param", BAD_GRAD_P)
+def test_network_flow_refuses_grad_p(name, grad_p, param):
+    _raises(lambda: FLOW_FUNCS[name](O, S, grad_p), f"{name}: {param} must be")
+
+
+@pytest.mark.parametrize("name", sorted(FLOW_FUNCS))
+def test_network_flow_refuses_before_morse(name):
+    """The checks precede the segmentation branch: segmentation="morse" sees the same rule."""
+    _raises(lambda: FLOW_FUNCS[name]([0.0, 0.0], S, O, segmentation="morse", scene=(None,) * 4),
+            f"{name}: origin_zyx must be")
+
+
+@mpi
+@pytest.mark.parametrize("shape, param", [
+    ([N, N], "global_shape_zyx"), ([], "global_shape_zyx"), ([N] * 4, "global_shape_zyx"),
+    ([0, N, N], "global_shape_zyx[0]"), ([N, -1, N], "global_shape_zyx[1]")])
+def test_extract_network_flow_mpi_refuses_global_shape(shape, param):
+    _raises(lambda: pnm.extract_network_flow_mpi(_sdf(), shape, O, S, *_mac()),
+            f"extract_network_flow_mpi: {param} must be")
+
+
+def test_network_flow_accepts():
+    """A valid physical grid and gradient still return the one-pore network (MPI: the same)."""
+    o, s, g = [-1.0, 2.0, -3.0], [0.5, 0.25, 2.0], [1.0, -2.0, 0.5]
+    d = pnm.extract_network_flow(_sdf(), o, s, *_mac(), grad_p_zyx=g)
+    assert len(d["pore_volume"]) == 1
+    if HAS_MPI:
+        dm = pnm.extract_network_flow_mpi(_sdf(), [N, N, N], o, s, *_mac(), grad_p_zyx=g)
+        assert np.array_equal(dm["pore_volume"], d["pore_volume"])
+
+
+# --- solve_network_flow ------------------------------------------------------------------------
+
+FIXTURE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data",
+                       "netsolve_fixture.npz")
+NET_KEYS = ("throats", "pore_volume", "throat_area", "throat_normal_zyx", "throat_leg_zyx")
+COEFF_KEYS = ("a", "c", "beta", "xc", "A", "beta_v", "xc_v", "a_sigma", "beta_sigma", "xc_sigma")
+
+
+def _solve_inputs():
+    """The netsolve fixture (a small periodic lattice network): network, P1 coefficients, kwargs."""
+    d = np.load(FIXTURE)
+    net = {k: np.array(d[k]) for k in NET_KEYS}
+    coeff = {k: d[f"P1/{k}"] for k in COEFF_KEYS}
+    coeff["profile"] = "P1"
+    kw = dict(rho=float(d["rho"]), mu=float(d["mu"]), grad_p_zyx=[-float(d["drives"][0]), 0.0, 0.0],
+              box_volume=float(d["box_volume"]))
+    return net, coeff, kw
+
+
+@pytest.mark.parametrize("change, param", [
+    (dict(grad_p_zyx=[NAN, 0.0, 0.0]), "grad_p_zyx[0]"), (dict(grad_p_zyx=[0.0, INF, 0.0]), "grad_p_zyx[1]"),
+    (dict(grad_p_zyx=[0.0, 0.0, -INF]), "grad_p_zyx[2]"), (dict(rho=INF), "rho"), (dict(mu=INF), "mu"),
+    (dict(box_volume=0.0), "box_volume"), (dict(box_volume=-1.0), "box_volume"),
+    (dict(box_volume=NAN), "box_volume"), (dict(box_volume=INF), "box_volume")])
+def test_solve_network_flow_refuses(change, param):
+    net, coeff, kw = _solve_inputs()
+    kw.update(change)
+    _raises(lambda: pnm.solve_network_flow(net, coeff, **kw), f"solve_network_flow: {param} must be")
+
+
+@pytest.mark.parametrize("label", [0, -1, "N+1"])
+def test_solve_network_flow_refuses_throat_label(label):
+    net, coeff, kw = _solve_inputs()
+    n = len(net["pore_volume"])
+    net["throats"][1, 1] = n + 1 if label == "N+1" else label
+    _raises(lambda: pnm.solve_network_flow(net, coeff, **kw),
+            "solve_network_flow: network['throats'][1, 1] must be")
+
+
+def test_solve_network_flow_keeps_its_runtime_errors():
+    """The checks that predate this round stay RuntimeError (grad_p_zyx length, rho or mu <= 0)."""
+    net, coeff, kw = _solve_inputs()
+    for change in (dict(grad_p_zyx=[0.0, 0.0]), dict(rho=0.0), dict(mu=-1.0), dict(rho=NAN)):
+        with pytest.raises(RuntimeError):
+            pnm.solve_network_flow(net, coeff, **{**kw, **change})
+
+
+def test_solve_network_flow_accepts():
+    net, coeff, kw = _solve_inputs()
+    r = pnm.solve_network_flow(net, coeff, **kw)
+    assert r["converged"] and len(r["superficial_velocity_zyx"]) == 3

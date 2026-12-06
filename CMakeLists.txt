@@ -102,6 +102,20 @@ configure_file(${CMAKE_CURRENT_SOURCE_DIR}/packaging/_pnm.pyi
 file(TOUCH ${CMAKE_CURRENT_BINARY_DIR}/peclet/pnm/py.typed)
 target_include_directories(pnm PRIVATE src "${PECLET_CORE_INCLUDE}")
 target_link_libraries(pnm PRIVATE Kokkos::kokkos)
+# Morse route stages: src/morse/stages.cpp is the only TU that
+# includes the src/morse kernels, compiled in its own target with floating-point contraction OFF on
+# both backends (-ffp-contract=off host, --fmad=false CUDA; checked by the pnm_morse_nofma ctest) so
+# the kernels transcribed from the study's numba oracle are bitwise. The binding TU and the default
+# extraction path keep their own flags.
+add_library(pnm_morse_stages STATIC src/morse/stages.cpp)
+set_target_properties(pnm_morse_stages PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(pnm_morse_stages PUBLIC src PRIVATE "${PECLET_CORE_INCLUDE}")
+target_link_libraries(pnm_morse_stages PRIVATE Kokkos::kokkos)
+target_compile_options(pnm_morse_stages PRIVATE -ffp-contract=off)
+if(Kokkos_ENABLE_CUDA)
+  target_compile_options(pnm_morse_stages PRIVATE --fmad=false)
+endif()
+target_link_libraries(pnm PRIVATE pnm_morse_stages)
 # HIP/lld strictness: nanobind's --gc-sections can drop Kokkos SharedAllocationRecord<HIPSpace>
 # vtables it only later finds referenced. Keep sections on HIP (nvcc/ld is lenient).
 if(Kokkos_ENABLE_HIP)
@@ -119,6 +133,8 @@ if(PECLET_PNM_MPI)
   find_package(MPI REQUIRED COMPONENTS CXX)
   target_compile_definitions(pnm PRIVATE PECLET_PNM_MPI=1)
   target_link_libraries(pnm PRIVATE MPI::MPI_CXX)
+  target_compile_definitions(pnm_morse_stages PRIVATE PECLET_PNM_MPI=1)
+  target_link_libraries(pnm_morse_stages PRIVATE MPI::MPI_CXX)
   message(STATUS "pnm: distributed extraction ENABLED (MPI)")
 endif()
 
@@ -139,6 +155,48 @@ if(PECLET_PNM_BUILD_TESTS)
   # Python binding tests run against the module staged in this build tree (PYTHONPATH=<build>).
   add_test(NAME pnm_python_smoke
            COMMAND "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_smoke.py")
+  # labels= entry (docs/network_solve.md): pnm's own ascent labels reproduce the
+  # default extract_network_flow bitwise; anchors; out-of-contract inputs raise.
+  add_test(NAME pnm_python_labels
+           COMMAND "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_labels.py")
+  # Moment frame: pore/patch offsets unwrapped by connectivity — a patch longer than L/2
+  # against its exact centroid and moments; a box-wrapping patch keeps the old frame, flagged.
+  add_test(NAME pnm_python_frame
+           COMMAND "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_frame.py")
+  # Film ties: equal-hop film faces shared 1/m by their core
+  # patches, against an independent numpy oracle; capacity overflow raises.
+  add_test(NAME pnm_python_film_split
+           COMMAND "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_film_split.py")
+  # Morse route scene ingestion + candidate queries:
+  # mismatch against a numpy SDF, the axes-swapped scene and out-of-scope scenes raise, LeafTable,
+  # phi bitwise across bin counts, Verlet radii and Verlet lists.
+  add_test(NAME pnm_python_morse_scene
+           COMMAND "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_morse_scene.py")
+  # Morse route ASC pass 1: start set, ascents to the body centres of a
+  # sphere lattice with |S| = 8, bitwise inertness to Verlet radius / bins / start order, min-norm.
+  add_test(NAME pnm_python_morse_ascend
+           COMMAND "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_morse_ascend.py")
+  # Morse route CERT: the DERIV (b) plateau window of three rotated boxes
+  # at its segment midpoint (M.6 .11), a certified lattice maximum, the M.1.1 share flag.
+  add_test(NAME pnm_scene_plateau
+           COMMAND "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_morse_cert.py")
+  # Morse route hypot_cr: 10^4 rows + 2000 midpoint-guard rows
+  # (REVIEW-D1p F4) correctly rounded on the execution space and the host loop (exact integer
+  # reference); hypot="libm" host only.
+  add_test(NAME pnm_morse_hypot_cr
+           COMMAND "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_morse_hypot.py")
+  # Morse route public entry: the derived corner is the scene's
+  # corner, a sphere lattice's 8 pores, P7 = a plain labels= call, the argument throws.
+  add_test(NAME pnm_python_morse_entry
+           COMMAND "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_morse_entry.py")
+  # Morse route P8 window rays: a 2x2x2 sphere
+  # lattice at R = a/2 and 0.45a, 24 windows, R_ins, normals, centroids, area, no cap / G-OVL hit.
+  add_test(NAME pnm_scene_lattice
+           COMMAND "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_scene_lattice.py")
+  # Junction-law network solve (docs/network_solve.md), single rank: pnm vs the reference
+  # oracle on a small stored fixture (G6.1/G6.5-small) and bitwise run-to-run (G6.2-small).
+  add_test(NAME pnm_netsolve
+           COMMAND "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_netsolve.py")
   # The 7199-pore gate needs the suite's ring packing (../flow/data, not shipped with this repo):
   # the script exits 77 when the file is absent and ctest reports the test as SKIPPED, not passed.
   set(PECLET_PNM_PACKING_RING_VTI "${CMAKE_CURRENT_SOURCE_DIR}/../flow/data/packing_ring.vti"
@@ -147,9 +205,12 @@ if(PECLET_PNM_BUILD_TESTS)
            COMMAND "${Python_EXECUTABLE}"
                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_packing_ring.py"
                    "${PECLET_PNM_PACKING_RING_VTI}")
-  set_tests_properties(pnm_python_smoke pnm_python_packing_ring PROPERTIES
+  set_tests_properties(pnm_python_smoke pnm_python_labels pnm_python_frame pnm_python_film_split
+                       pnm_python_morse_scene pnm_python_morse_ascend pnm_scene_plateau
+                       pnm_morse_hypot_cr pnm_python_morse_entry pnm_scene_lattice pnm_netsolve
+                       pnm_python_packing_ring PROPERTIES
     ENVIRONMENT "PYTHONPATH=${CMAKE_CURRENT_BINARY_DIR}")
-  set_tests_properties(pnm_python_packing_ring PROPERTIES SKIP_RETURN_CODE 77)
+  set_tests_properties(pnm_python_packing_ring pnm_scene_plateau PROPERTIES SKIP_RETURN_CODE 77)
   # The entry points refuse a wrong-length triple, NaN/Inf, a non-positive spacing or a negative
   # count with ValueError naming the parameter, and a valid call still passes
   # (src/pnm_bindings_checks.hpp).
@@ -164,6 +225,31 @@ if(PECLET_PNM_BUILD_TESTS)
                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_stub_sync.py")
   set_tests_properties(pnm_python_stub_sync PROPERTIES
     ENVIRONMENT "PYTHONPATH=${CMAKE_CURRENT_BINARY_DIR}")
+  # Distributed junction-law solve (docs/network_solve.md): np 1/2/4
+  # vs the single-rank solve on the pnm_netsolve fixture (G6.4-small; np 1 bitwise).
+  if(PECLET_PNM_MPI)
+    set(_pnm_mpirun "${MPIEXEC_EXECUTABLE}")
+    if(NOT _pnm_mpirun)
+      set(_pnm_mpirun /usr/bin/mpirun)
+    endif()
+    separate_arguments(_pnm_py_preflags NATIVE_COMMAND "${MPIEXEC_PREFLAGS}")
+    foreach(np 1 2 4)
+      add_test(NAME pnm_netsolve_mpi_np${np}
+               COMMAND ${_pnm_mpirun} -np ${np} ${_pnm_py_preflags} "${Python_EXECUTABLE}"
+                       "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_netsolve_mpi.py")
+      set_tests_properties(pnm_netsolve_mpi_np${np} PROPERTIES PROCESSORS ${np} LABELS mpi
+                           ENVIRONMENT "PYTHONPATH=${CMAKE_CURRENT_BINARY_DIR}")
+    endforeach()
+    # Distributed Morse entry: the sphere-lattice cases
+    # R = a/2 and 0.45a through extract_network_flow_mpi(segmentation="morse") vs the single-rank call.
+    foreach(np 1 2 4)
+      add_test(NAME pnm_scene_mpi_np${np}
+               COMMAND ${_pnm_mpirun} -np ${np} ${_pnm_py_preflags} "${Python_EXECUTABLE}"
+                       "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_scene_mpi.py")
+      set_tests_properties(pnm_scene_mpi_np${np} PROPERTIES PROCESSORS ${np} LABELS mpi
+                           ENVIRONMENT "PYTHONPATH=${CMAKE_CURRENT_BINARY_DIR};OMP_NUM_THREADS=2;OMP_PROC_BIND=false")
+    endforeach()
+  endif()
 endif()
 
 # --- pip / scikit-build-core install rule -------------------------------------------------------

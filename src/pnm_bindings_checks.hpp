@@ -15,6 +15,7 @@
 
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <new>
 #include <optional>
@@ -66,6 +67,14 @@ inline void positiveEach(const char* who, const char* name, const std::vector<do
             std::string("finite and > 0 as float32 (") + dim + ")", a[i]);
   }
 }
+/// Each component finite (a double that is not narrowed: any sign).
+inline void finiteDoubleEach(const char* who, const char* name, const std::vector<double>& a,
+                             const char* dim) {
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    require(std::isfinite(a[i]), who, component(name, i), std::string("finite (") + dim + ")",
+            a[i]);
+  }
+}
 /// Each component an integer >= `lo` (a voxel count).
 inline void countEach(const char* who, const char* name, const std::vector<int>& a, int lo) {
   for (std::size_t i = 0; i < a.size(); ++i) {
@@ -108,6 +117,46 @@ inline void topologyShape(const std::optional<std::vector<int>>& shape) {
   for (int s : *shape) {
     require(!__builtin_mul_overflow(n, static_cast<std::size_t>(s), &n), "extract_topology",
             "shape_zyx", "a grid whose voxel count fits in 64 bits", static_cast<double>(s));
+  }
+}
+
+/// extract_network_flow(_mpi)'s grid, global grid (MPI entry only) and macroscopic pressure
+/// gradient, checked before the segmentation branch so both segmentations see the same rules.
+inline void networkFlowArgs(const char* who, const std::vector<double>& origin,
+                            const std::vector<double>& spacing, const std::vector<double>& grad_p,
+                            const std::vector<int>* global_shape) {
+  if (global_shape) {
+    globalShapeZyx(who, *global_shape, /*sized=*/false);
+  }
+  grid(who, origin, spacing);
+  triple(who, "grad_p_zyx", grad_p.size());
+  finiteDoubleEach(who, "grad_p_zyx", grad_p, "pressure units per length unit");
+}
+
+/// solve_network_flow's scalar inputs. The length of grad_p_zyx and rho, mu > 0 keep their
+/// RuntimeError (they predate this check); these add the infinite and NaN values they let through
+/// and an explicit box_volume that is not a volume (it used to drop superficial_velocity_zyx
+/// silently).
+inline void networkSolveArgs(double rho, double mu, const std::vector<double>& grad_p,
+                             const std::optional<double>& box_volume) {
+  const char* who = "solve_network_flow";
+  finiteDoubleEach(who, "grad_p_zyx", grad_p, "pressure units per length unit");
+  require(std::isfinite(rho), who, "rho", "finite and > 0 (mass per volume)", rho);
+  require(std::isfinite(mu), who, "mu", "finite and > 0 (dynamic viscosity)", mu);
+  if (box_volume) {
+    require(std::isfinite(*box_volume) && *box_volume > 0.0, who, "box_volume",
+            "finite and > 0 (length units cubed)", *box_volume);
+  }
+}
+
+/// solve_network_flow's network['throats']: 1-based pore labels in 1..n_pores (a label outside
+/// that range would index past the per-pore tables).
+inline void throatLabels(const std::vector<std::int64_t>& throats, std::size_t n_pores) {
+  for (std::size_t i = 0; i < throats.size(); ++i) {
+    require(throats[i] >= 1 && static_cast<std::uint64_t>(throats[i]) <= n_pores,
+            "solve_network_flow",
+            "network['throats'][" + std::to_string(i / 2) + ", " + std::to_string(i % 2) + "]",
+            "a pore label in 1.." + std::to_string(n_pores), static_cast<double>(throats[i]));
   }
 }
 

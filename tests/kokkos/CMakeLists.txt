@@ -24,3 +24,16 @@ target_include_directories(test_pnm PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../sr
                            "${PECLET_CORE_INCLUDE}")
 target_link_libraries(test_pnm PRIVATE Kokkos::kokkos)
 add_test(NAME pnm_single_rank COMMAND test_pnm)
+
+# pnm_morse_nofma: the Morse stage target keeps FP contraction
+# off on both backends. Only in the root build, where the pnm_morse_stages target exists.
+if(TARGET pnm_morse_stages)
+  add_executable(test_morse_nofma test_morse_nofma.cpp)
+  target_link_libraries(test_morse_nofma PRIVATE pnm_morse_stages Kokkos::kokkos)
+  add_test(NAME pnm_morse_nofma COMMAND test_morse_nofma)
+  # pnm_morse_ray_table (REVIEW-D1p F2): P8 uploads the embedded ray basis (src/morse/ray_table.hpp)
+  # bitwise; reports, without failing, whether this host's std::cos/std::sin agree with it.
+  add_executable(test_morse_ray_table test_morse_ray_table.cpp)
+  target_link_libraries(test_morse_ray_table PRIVATE pnm_morse_stages Kokkos::kokkos)
+  add_test(NAME pnm_morse_ray_table COMMAND test_morse_ray_table)
+endif()

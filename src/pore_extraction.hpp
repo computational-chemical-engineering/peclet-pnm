@@ -16,6 +16,8 @@
 #include <array>
 #include <cstdint>
 #include <Kokkos_Core.hpp>
+#include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -252,11 +254,44 @@ struct NetworkFlow {
   std::vector<double> pore_mean_kinetic_energy;  // volume mean of ½|u_c|²
   std::vector<double> pore_mean_velocity_zyx;    // volume mean of u_c
   std::vector<double> pore_volume_centroid_zyx;  // in the image frame of the pore's peak voxel
+  // Junction-law extension (docs/network_solve.md); symmetric tensors 6 per item in
+  // the order zz, zy, zx, yy, yx, xx; offsets integer-anchored (no float image decision).
+  std::vector<double> throat_flux_moment_zyx;  // sum o·A·(x_f − c_t)(u·n), oriented li -> lj
+  std::vector<double> throat_leg_zyx;  // (M,2,3): c_t − X_li, c_t − X_lj (volume centroids)
+  std::vector<double> throat_area_moment_zyx;   // sum o·A·(x_f − c_t)(x_f − c_t)ᵀ
+  std::vector<double> throat_inscribed_radius;  // max over the faces of ½(sdf_c + sdf_nb)
+  std::vector<double> pore_gyration_zyx;  // sum h³ (x_c − X_p)(x_c − X_p)ᵀ over the fluid cells
+  // Moment frame: kernels::kFrame* status bits per item. 0 = the cell / face offsets
+  // from the peak voxel are unwrapped by connectivity; kFrameWraps = connected to its own
+  // periodic image, the old min-image frame is kept; kFrameUnreached = cells (faces) not
+  // connected to the start (a pore's further fluid components, each unwrapped from its cell
+  // nearest the peak; a patch keeps the old frame); kFrameNearestSeed (throats) = the patch
+  // started from its face nearest the peak.
+  std::vector<std::int8_t> throat_frame_status;
+  std::vector<std::int8_t> pore_frame_status;
+  // Film ties: a film face at equal hop distance from m >= 2 core patches
+  // of its pair belongs to each with weight 1/m. Per throat, the number of such faces in its
+  // patch; in total, the number of such faces (each counted once).
+  std::vector<int> throat_tie_faces;
+  long long num_tie_faces = 0;
+  // Optional per-face patch membership (off by default, `face_table`): one row per
+  // (owned face, patch of S_f): global fid = 3*gid+d, patch slot (index into `throats`), |S_f|.
+  // MPI: this rank's owned faces only. Empty and absent from the binding dict unless requested.
+  bool has_face_table = false;
+  std::vector<std::int64_t> face_fid;
+  std::vector<int> face_patch;
+  std::vector<std::int8_t> face_mult;
 };
 
 /// Move the host finishers' results into the NetworkFlow (both pipelines).
 inline void assignExtras(NetworkFlow& out, kernels::ThroatExtras&& te,
-                         kernels::PoreVolumeStats&& ps, std::vector<double>&& dpMean) {
+                         kernels::PoreVolumeStats&& ps, std::vector<double>&& dpMean,
+                         std::vector<double>&& legs, std::vector<double>&& rins) {
+  out.throat_flux_moment_zyx = std::move(te.flux_moment_zyx);
+  out.throat_leg_zyx = std::move(legs);
+  out.throat_area_moment_zyx = std::move(te.area_moment_zyx);
+  out.throat_inscribed_radius = std::move(rins);
+  out.pore_gyration_zyx = std::move(ps.gyration_zyx);
   out.throat_momentum_flux_zyx = std::move(te.momentum_flux_zyx);
   out.throat_kinetic_energy_flux = std::move(te.kinetic_energy_flux);
   out.throat_pressure_work_flux = std::move(te.pressure_work_flux);
@@ -270,100 +305,132 @@ inline void assignExtras(NetworkFlow& out, kernels::ThroatExtras&& te,
   out.pore_volume_centroid_zyx = std::move(ps.centroid_zyx);
 }
 
-inline NetworkFlow extract_network_flow_k(
-    const std::vector<float>& sdf_h, std::array<int, 3> resolution, std::array<float, 3> origin,
-    std::array<float, 3> spacing, const std::vector<double>& u_h, const std::vector<double>& v_h,
-    const std::vector<double>& w_h, const std::vector<double>& p_h, const std::vector<double>& ox_h,
-    const std::vector<double>& oy_h,
-    const std::vector<double>& oz_h,  // pass empty vectors for a fully-open (non-cut-cell) grid
-    std::array<double, 3> grad_p) {
-  namespace kn = kernels;
-  NetworkFlow out;
-  if (sdf_h.empty())
-    return out;
-  const I3 res{resolution[0], resolution[1], resolution[2]};
-  const GridGeo geo = GridGeo::of(res);
-  const std::size_t n = sdf_h.size();
-  Exec space;
-  using R1 = kn::R1;
+/// The moment-frame status per throat / pore as int8 (both pipelines).
+inline void assignFrameStatus(NetworkFlow& out, const std::vector<int>& tstat,
+                              const std::vector<int>& pstat) {
+  out.throat_frame_status.assign(tstat.begin(), tstat.end());
+  out.pore_frame_status.assign(pstat.begin(), pstat.end());
+}
 
-  Kokkos::View<float*, Mem> sdf("nf::sdf", n);
-  uploadVec(sdf_h, sdf);
-  Kokkos::View<int*, Mem> roots;
-  Kokkos::View<int*, Mem> seg = segmentVolumeView(sdf, resolution, spacing, &roots);
-
-  // number of pore labels
-  const int np = kn::maxLabel(space, geo, seg);
-  if (np == 0)
-    return out;
-
-  // pore centers: the basin peak (gradient-path root) per label + centroid refinement
-  Kokkos::View<int*, Mem> peak("nf::peak", np);
-  Kokkos::parallel_for(
-      "nf::peaks", R1(space, 0, n), KOKKOS_LAMBDA(std::size_t i) {
-        if (sdf(i) > 0.0f && roots(i) == static_cast<int>(i))
-          peak(seg(i) - 1) = static_cast<int>(i);
-      });
-  space.fence();
-  Kokkos::View<Pore*, Mem> poresD("nf::pores", np);
-  {
-    const float oxo = origin[0], oyo = origin[1], ozo = origin[2];
-    const float sx = spacing[0], sy = spacing[1], sz = spacing[2];
-    const GridGeo g = geo;
-    Kokkos::parallel_for(
-        "nf::centers", R1(space, 0, np), KOKKOS_LAMBDA(int k) {
-          int ix, iy, iz;
-          g.ownedCoords(peak(k), ix, iy, iz);
-          poresD(k) = kn::poreAt(g, sdf, ix, iy, iz, oxo, oyo, ozo, sx, sy, sz);
-        });
-    space.fence();
-  }
-  out.pores = downloadN(poresD, static_cast<std::size_t>(np));
-
-  // fields on device
-  auto upl = [&](const std::vector<double>& h, const char* nm, bool required) {
-    Kokkos::View<double*, Mem> d(nm, required || !h.empty() ? n : 0);
-    if (!h.empty())
-      uploadVec(h, d);
-    return d;
-  };
-  Kokkos::View<double*, Mem> u = upl(u_h, "nf::u", true), v = upl(v_h, "nf::v", true),
-                             w = upl(w_h, "nf::w", true), p = upl(p_h, "nf::p", true);
-  const bool hasOpen = !ox_h.empty();
-  Kokkos::View<double*, Mem> ox = upl(ox_h, "nf::ox", false), oy = upl(oy_h, "nf::oy", false),
-                             oz = upl(oz_h, "nf::oz", false);
-
-  // pore-center pressures: trilinear interpolation of the cell-centered periodic p
-  Kokkos::View<double*, Mem> ppres("nf::ppres", np);
-  {
-    const float oxo = origin[0], oyo = origin[1], ozo = origin[2];
-    const float sx = spacing[0], sy = spacing[1], sz = spacing[2];
-    const GridGeo g = geo;
-    Kokkos::parallel_for(
-        "nf::pore_pressure", R1(space, 0, np), KOKKOS_LAMBDA(int k) {
-          const Pore po = poresD(k);
-          const double gp[3] = {(po.x - oxo) / sx, (po.y - oyo) / sy, (po.z - ozo) / sz};
-          ppres(k) = kn::trilinear(g, p, gp);
-        });
-    space.fence();
-  }
-  {
-    auto hv = downloadN(ppres, static_cast<std::size_t>(np));
-    out.pore_pressure.assign(hv.begin(), hv.end());
-  }
-
-  // FLOW-basin labels for every cell: gradient ascent from ALL cells (not just sdf>0). Cut cells
-  // whose CENTER is inside the solid still carry real openness-weighted flux (the near-wall
-  // staircase); keyed on seg alone that flux bypasses the pore-pore interface (measured: 6% of
-  // the tube flux through the wall annulus, exactly the pore residual). Ascent assigns each such
-  // cell to the pore basin whose flow it carries; deep solid ends at a solid peak (negative
-  // label) and carries no flux.
-  Kokkos::View<int*, Mem> flowLab("nf::flowLab", n);
-  kn::gradientWalk(
-      space, geo, sdf, true, KOKKOS_LAMBDA(Index i, Index walker) {
+/// Flow-basin labels of the default (ascent) segmentation for EVERY cell: gradient ascent from ALL
+/// cells (not just sdf>0). Cut cells whose CENTER is inside the solid still carry real
+/// openness-weighted flux (the near-wall staircase); keyed on seg alone that flux bypasses the
+/// pore-pore interface (measured: 6% of the tube flux through the wall annulus, exactly the pore
+/// residual). Ascent assigns each such cell to the pore basin whose flow it carries; deep solid
+/// ends at a solid peak (label <= 0) and carries no flux.
+inline Kokkos::View<int*, Mem> flowBasinView(const Kokkos::View<float*, Mem>& sdf,
+                                             const Kokkos::View<int*, Mem>& seg,
+                                             std::array<int, 3> resolution) {
+  const GridGeo geo = GridGeo::of(I3{resolution[0], resolution[1], resolution[2]});
+  Kokkos::View<int*, Mem> flowLab("nf::flowLab", sdf.extent(0));
+  kernels::gradientWalk(
+      Exec(), geo, sdf, true, KOKKOS_LAMBDA(Index i, Index walker) {
         flowLab(i) = seg(walker);  // seg at a pore peak == its pore label id
       });
+  return flowLab;
+}
 
+/// pnm's own ascent segmentation in the `labels=` convention (flat x-fastest, pores 1..N, 0 =
+/// none): the flow-basin labels above with every non-pore label mapped to 0. Feeding it to
+/// extract_network_flow_k(..., &labels) reproduces the default extraction bitwise (the C++
+/// tests use it as the oracle input).
+inline std::vector<int> ascent_labels_k(const std::vector<float>& sdf_h,
+                                        std::array<int, 3> resolution,
+                                        std::array<float, 3> spacing) {
+  if (sdf_h.empty())
+    return {};
+  Kokkos::View<float*, Mem> sdf("al::sdf", sdf_h.size());
+  uploadVec(sdf_h, sdf);
+  Kokkos::View<int*, Mem> seg = segmentVolumeView(sdf, resolution, spacing);
+  Kokkos::View<int*, Mem> lab = flowBasinView(sdf, seg, resolution);
+  std::vector<int> h = downloadN(lab, sdf_h.size());
+  for (int& l : h)
+    l = l > 0 ? l : 0;
+  return h;
+}
+
+/// `labels` (optional, flat x-fastest, int32; pores 1..N, 0 = none): when given, the
+/// segmentation stage is SKIPPED and every downstream stage (face CCL, tiers, fluxes, moments, the
+/// §5.1 keys) runs on the supplied labels — they are the flow-basin labels of every cell (cut cells
+/// included) and, on the fluid cells, the pore segments. Pore anchors = per label the cell with
+/// the largest (sdf, gid). Throws on a size mismatch, a negative label, or a label in 1..N that
+/// no cell carries.
+/// extract_network_flow_k's labels: seg = the pore segments (read on the fluid cells), flowLab =
+/// the flow basin of every cell, peak = the anchor cell (pore centre voxel) per label; np = 0 when
+/// there is no pore. Without `labels` pnm's ascent segmentation, else the given labels' anchors.
+struct FlowLabels {
+  Kokkos::View<int*, Mem> seg, flowLab, peak;
+  int np = 0;
+};
+inline FlowLabels flowLabels(const Exec& space, const GridGeo& geo, Kokkos::View<float*, Mem> sdf,
+                             std::array<int, 3> resolution, std::array<float, 3> spacing,
+                             const std::vector<int>* labels) {
+  namespace kn = kernels;
+  using R1 = kn::R1;
+  const std::size_t n = sdf.extent(0);
+  FlowLabels fl;
+  Kokkos::View<int*, Mem>&seg = fl.seg, &flowLab = fl.flowLab, &peak = fl.peak;
+  int& np = fl.np;
+  if (!labels) {
+    Kokkos::View<int*, Mem> roots;
+    seg = segmentVolumeView(sdf, resolution, spacing, &roots);
+
+    // number of pore labels
+    np = kn::maxLabel(space, geo, seg);
+    if (np == 0)
+      return fl;
+
+    // pore centers: the basin peak (gradient-path root) per label + centroid refinement
+    peak = Kokkos::View<int*, Mem>("nf::peak", np);
+    Kokkos::parallel_for(
+        "nf::peaks", R1(space, 0, n), KOKKOS_LAMBDA(std::size_t i) {
+          if (sdf(i) > 0.0f && roots(i) == static_cast<int>(i))
+            peak(seg(i) - 1) = static_cast<int>(i);
+        });
+    space.fence();
+    flowLab = flowBasinView(sdf, seg, resolution);
+  } else {
+    Kokkos::View<int*, Mem> lab("nf::labels", n);
+    uploadVec(*labels, lab);
+    const int mn = kn::minLabel(space, geo, lab);
+    if (mn < 0)
+      throw std::runtime_error("labels: negative label " + std::to_string(mn) +
+                               " (pores are 1..N, 0 = none)");
+    np = kn::maxLabel(space, geo, lab);
+    if (np == 0)
+      return fl;
+    seg = lab;
+    flowLab = lab;
+    Kokkos::View<float*, Mem> best("nf::anchor_sdf", np);
+    Kokkos::View<Index*, Mem> agid("nf::anchor_gid", np);
+    Kokkos::deep_copy(best, -Kokkos::Experimental::infinity_v<float>);
+    Kokkos::deep_copy(agid, Index(-1));
+    kn::labelAnchorValue(space, geo, lab, sdf, best);
+    kn::labelAnchorGid(space, geo, lab, sdf, best, agid);
+    const auto ah = downloadN(agid, static_cast<std::size_t>(np));
+    std::vector<int> pk(np);
+    for (int k = 0; k < np; ++k) {
+      if (ah[k] < 0)
+        throw std::runtime_error("labels: label " + std::to_string(k + 1) + " of 1.." +
+                                 std::to_string(np) + " has no cell (pores must be 1..N)");
+      pk[k] = static_cast<int>(ah[k]);  // GridGeo: gid == cell index
+    }
+    peak = Kokkos::View<int*, Mem>("nf::peak", np);
+    uploadVec(pk, peak);
+  }
+  return fl;
+}
+
+/// The interface-face patches of extract_network_flow_k: fpar = the final patch label per face
+/// (-1 = none), fpair = the (lo<<32|hi) pair key per face, ftie = the film-tie labels.
+struct InterfacePatches {
+  Kokkos::View<Index*, Mem> fpar, fpair, ftie;
+};
+inline InterfacePatches interfacePatches(
+    const Exec& space, const GridGeo& geo, Kokkos::View<int*, Mem> flowLab,
+    Kokkos::View<float*, Mem> sdf, const kernels::FaceOpenness<Kokkos::View<double*, Mem>>& openD) {
+  namespace kn = kernels;
+  const std::size_t n = sdf.extent(0);
   // ---- per-patch throats: CCL over the interface FACES -------------------------------------
   // A throat is a CONNECTED patch of open interface faces, not the whole label pair: two pores
   // touching at two disjoint places (e.g. once directly and once through the periodic wrap) are
@@ -372,20 +439,25 @@ inline NetworkFlow extract_network_flow_k(
   // Each patch is keyed by its minimum fid, so the throat list is grid-deterministic.
   // Two-tier patching: CORE faces — both cells FLUID-centered (sdf > 0) — define the patches by
   // CCL; FILM faces (at least one solid-centered cell; they exist only because the flow basins
-  // extend into the cut-cell staircase) then ATTACH to the minimum reachable core patch by label
-  // propagation, so a film can never bridge two core patches into one. The fluid-centered
+  // extend into the cut-cell staircase) then ATTACH face by face to the core patch nearest in face
+  // hops, so a film can never bridge two core patches into one, and a film
+  // touching two is split along its hop bisector; a face at equal hops from several core patches
+  // belongs to all of them with weight 1/m (`ftie`). The fluid-centered
   // criterion is geometric and parameter-free: a wall-hugging film cannot contain a core face by
   // construction (measured: an openness threshold could not separate two capsule throats bridged
   // by a wall film whose staircase faces reach openness ~0.7). Films reaching no core patch
-  // become their own patches. Every interface face lands in exactly one patch — exact bookkeeping.
+  // become their own patches. Every interface face's weights sum to 1 — exact bookkeeping.
   const std::size_t nf = 3 * n;
   Kokkos::View<Index*, Mem> fpar("nf::fpar", nf);    // final patch label per face, -1 = none
   Kokkos::View<Index*, Mem> fpair("nf::fpair", nf);  // (lo<<32|hi) pair key per face
+  Kokkos::View<Index*, Mem> ftie("nf::ftie", kn::kTieExtra * nf);  // film-tie labels, -1 = none
+  Kokkos::deep_copy(ftie, Index(-1));
+  const kn::FaceLabels<decltype(fpar), decltype(ftie)> faceLabs{fpar, ftie};
   {
     Kokkos::View<Index*, Mem> par("nf::fccl", nf);  // CCL parents (core, then leftover)
     Kokkos::View<char*, Mem> core("nf::fcore", nf);
     Kokkos::View<int, Mem> changed("nf::fchanged");
-    kn::faceInit(space, geo, flowLab, sdf, ox, oy, oz, hasOpen, core, par, fpair);
+    kn::faceInit(space, geo, flowLab, sdf, openD, core, par, fpair);
     // one CCL fixpoint over the faces with par >= 0 (used twice: core tier, then leftover films)
     auto cclPass = [&]() {
       kn::cclFixpoint(space, par, nf, changed,
@@ -397,20 +469,40 @@ inline NetworkFlow extract_network_flow_k(
     };
     cclPass();  // core tier
     kn::faceLabelCore(space, nf, par, fpair, fpar, rootOf);
-    // film attachment: min reachable core-patch label, propagated through films (Jacobi min)
+    // film attachment: each film face joins the core patches
+    // nearest to it in face hops (level-synchronous sweeps k = 1, 2, ...; equal hops: all of them)
+    Kokkos::View<int*, Mem> fdist("nf::fdist", nf);
+    kn::filmDistInit(space, nf, core, fdist);
     const kn::FlatFaces<Kokkos::View<Index*, Mem>> nbLab{fpar}, nbPair{fpair};
+    const kn::FlatTies<Kokkos::View<Index*, Mem>> nbTie{ftie};
+    const kn::FlatFaces<Kokkos::View<int*, Mem>> nbDist{fdist};
+    Kokkos::View<int, Mem> nover("nf::tie_over");
+    Kokkos::View<Index*, Mem> overFid("nf::tie_over_fid", kn::kTieOverList);
     int h_changed = 1;
-    while (h_changed) {
+    for (int k = 1; h_changed; ++k) {
       Kokkos::deep_copy(changed, 0);
-      kn::filmAttachSweep(space, geo, fpar, fpair, core, nbLab, nbPair, changed);
+      kn::filmAttachSweep(space, geo, faceLabs, fpair, fdist, nbLab, nbTie, nbPair, nbDist, k,
+                          changed, nover, overFid);
       h_changed = readScalar(changed);
     }
+    const int h_over = readScalar(nover);
+    if (h_over > 0)
+      throw std::runtime_error(kn::tieOverflowMessage(
+          h_over, downloadN(overFid, std::size_t(std::min(h_over, kn::kTieOverList)))));
     // leftover films (no core patch reachable): their own patches by a second CCL tier
     kn::leftoverInit(space, nf, fpar, par);
     cclPass();
     kn::faceLabelLeftover(space, nf, par, fpar, rootOf);
   }
-  // unique patch roots -> throat slots, ordered by (pair, root fid)
+  return {fpar, fpair, ftie};
+}
+
+/// Unique patch roots -> throat slots, ordered by (pair, root fid).
+inline kernels::ThroatSlots throatSlotTable(const Exec& space, Kokkos::View<Index*, Mem> fpar,
+                                            Kokkos::View<Index*, Mem> fpair) {
+  namespace kn = kernels;
+  using R1 = kn::R1;
+  const std::size_t nf = fpar.extent(0);
   kn::ThroatSlots slots;
   {
     Kokkos::View<Index*, Mem> rbuf("nf::rbuf", nf ? nf : 1), pbuf("nf::pbuf", nf ? nf : 1);
@@ -433,38 +525,256 @@ inline NetworkFlow extract_network_flow_k(
       rootPair[i] = {hr[i], hp[i]};
     slots = kn::throatSlots(std::move(rootPair));
   }
-  out.throats = slots.throats;
-  const std::size_t nt = out.throats.size();
-  Kokkos::View<Index*, Mem> keyD("nf::keys", nt);
-  Kokkos::View<int*, Mem> slotD("nf::slots", nt);
-  uploadVec(slots.keySorted, keyD);
-  uploadVec(slots.slotOf, slotD);
+  return slots;
+}
 
+/// Per pore its peak voxel: the centre in physical coordinates (host and device) and the integer
+/// global voxel coordinates (device).
+struct PeakAnchors {
+  std::vector<double> x, y, z;
+  Kokkos::View<double*, Mem> xD, yD, zD;
+  Kokkos::View<int*, Mem> ixD, iyD, izD;
+};
+inline PeakAnchors peakAnchors(Kokkos::View<int*, Mem> peak, int np, const I3& res,
+                               std::array<float, 3> origin, std::array<float, 3> spacing) {
+  PeakAnchors a;
   // Min-image anchor per pore: its PEAK VOXEL center — integer coordinates, so the periodic-image
   // branch is deterministic (the refined float centroid wobbles ~1e-8 under CUDA FMA
   // contraction, which flips the image of faces exactly half a period away — measured on a
   // symmetric sphere lattice).
   const auto peakH = downloadN(peak, static_cast<std::size_t>(np));
-  std::vector<double> ancX(np), ancY(np), ancZ(np);
+  std::vector<double>&ancX = a.x, &ancY = a.y, &ancZ = a.z;
+  ancX.resize(np);
+  ancY.resize(np);
+  ancZ.resize(np);
   for (int k = 0; k < np; ++k) {
     const int pk = peakH[k];
     ancX[k] = origin[0] + (pk % res.x) * double(spacing[0]);
     ancY[k] = origin[1] + ((pk / res.x) % res.y) * double(spacing[1]);
     ancZ[k] = origin[2] + (pk / (res.x * res.y)) * double(spacing[2]);
   }
-  Kokkos::View<double*, Mem> ancXD("nf::ancX", np), ancYD("nf::ancY", np), ancZD("nf::ancZ", np);
-  uploadVec(ancX, ancXD);
-  uploadVec(ancY, ancYD);
-  uploadVec(ancZ, ancZD);
+  a.xD = Kokkos::View<double*, Mem>("nf::ancX", np);
+  a.yD = Kokkos::View<double*, Mem>("nf::ancY", np);
+  a.zD = Kokkos::View<double*, Mem>("nf::ancZ", np);
+  uploadVec(ancX, a.xD);
+  uploadVec(ancY, a.yD);
+  uploadVec(ancZ, a.zD);
+  // the same anchors as integer global coords (integer-anchored offsets: throat moments, pore
+  // volume sums)
+  a.ixD = Kokkos::View<int*, Mem>("nf::pkX", np);
+  a.iyD = Kokkos::View<int*, Mem>("nf::pkY", np);
+  a.izD = Kokkos::View<int*, Mem>("nf::pkZ", np);
+  {
+    std::vector<int> pkx(np), pky(np), pkz(np);
+    for (int k = 0; k < np; ++k) {
+      pkx[k] = peakH[k] % res.x;
+      pky[k] = (peakH[k] / res.x) % res.y;
+      pkz[k] = peakH[k] / (res.x * res.y);
+    }
+    uploadVec(pkx, a.ixD);
+    uploadVec(pky, a.iyD);
+    uploadVec(pkz, a.izD);
+  }
+  return a;
+}
+
+/// The moment frame of extract_network_flow_k: poff/foff = the cell offsets of every pore from its
+/// peak voxel and the face offsets of every patch, unwrapped by connectivity; pstat/tstat = the
+/// pore/throat frame status bits.
+struct MomentFrames {
+  Kokkos::View<Index*, Mem> poff, foff;
+  Kokkos::View<int*, Mem> pstat, tstat;
+};
+template <class SlotsView>
+inline MomentFrames momentFrames(const Exec& space, const GridGeo& geo,
+                                 std::array<int, 3> resolution, Kokkos::View<float*, Mem> sdf,
+                                 const FlowLabels& fl, const InterfacePatches& ip,
+                                 const kernels::PeakVoxels<Kokkos::View<int*, Mem>>& pkD,
+                                 const SlotsView& slotsD) {
+  namespace kn = kernels;
+  using R1 = kn::R1;
+  const std::size_t n = sdf.extent(0), nf = 3 * n, nt = slotsD.n;
+  const int np = fl.np;
+  Kokkos::View<int*, Mem> seg = fl.seg, flowLab = fl.flowLab;
+  Kokkos::View<Index*, Mem> fpar = ip.fpar, ftie = ip.ftie;
+  const kn::FaceLabels<decltype(fpar), decltype(ftie)> faceLabs{fpar, ftie};
+  // moment frame (kernels "moment frame"): the cell offsets of every pore from its peak
+  // voxel, then the face offsets of every patch, unwrapped by connectivity
+  kn::frameCheckDims(resolution);
+  Kokkos::View<Index*, Mem> poff("nf::poff", n), pdist("nf::pdist", n);
+  Kokkos::View<Index*, Mem> foff("nf::foff", nf), fdistF("nf::fdistF", nf);
+  const kn::MomentFrame<Kokkos::View<Index*, Mem>, Kokkos::View<Index*, Mem>> poreFrame{poff,
+                                                                                        pdist},
+      faceFrame{foff, fdistF};
+  Kokkos::View<int*, Mem> pstat("nf::pstat", np), tstat("nf::tstat", nt);
+  {
+    Kokkos::View<int, Mem> changed("nf::frame_changed");
+    auto sweepToFixpoint = [&](const char* what, auto&& sweep) {
+      for (int k = 1;; ++k) {
+        if (k > kn::kFrameMaxSweeps)
+          throw std::runtime_error(std::string("network flow: the ") + what +
+                                   " frame did not converge in " +
+                                   std::to_string(kn::kFrameMaxSweeps) + " sweeps");
+        Kokkos::deep_copy(changed, 0);
+        sweep(k);
+        if (!readScalar(changed))
+          break;
+      }
+    };
+    kn::poreFrameInit(space, geo, seg, sdf, pkD, poreFrame);
+    // the component of the peak; then every further fluid component of a pore at once, from its
+    // cell nearest the peak (component minimum of poreSeedKey by Jacobi min sweeps)
+    auto poreSweeps = [&]() {
+      sweepToFixpoint(
+          "pore", [&](int k) { kn::poreFrameSweep(space, geo, seg, sdf, poreFrame, k, changed); });
+    };
+    poreSweeps();
+    {
+      Kokkos::View<Index*, Mem> ka("nf::frame_ckeyA", n), kb("nf::frame_ckeyB", n);
+      kn::poreCompKeyInit(space, geo, seg, sdf, pkD, resolution, pdist, ka);
+      sweepToFixpoint("component", [&](int) {
+        kn::poreCompKeySweep(space, geo, seg, sdf, pdist, ka, kb, changed);
+        std::swap(ka, kb);
+      });
+      kn::poreCompSeed(space, geo, seg, sdf, pkD, resolution, poreFrame, ka, pstat);
+    }
+    poreSweeps();
+    kn::poreFrameCheck(space, geo, seg, sdf, poreFrame, pstat);
+    Kokkos::View<int*, Mem> hasSeed("nf::frame_seed", nt);
+    Kokkos::View<Index*, Mem> nearKey("nf::frame_near", nt);
+    Kokkos::deep_copy(nearKey, Index(0x7fffffffffffffffLL));
+    kn::faceFrameSeed(space, geo, flowLab, seg, sdf, fpar, slotsD, pkD, resolution, poreFrame,
+                      pstat, faceFrame, hasSeed, nearKey);
+    kn::poreFrameFinish(space, geo, seg, sdf, pkD, resolution, poreFrame, pstat);
+    kn::faceFrameSeedNearest(space, geo, flowLab, fpar, slotsD, pkD, resolution, faceFrame, hasSeed,
+                             nearKey);
+    const kn::FlatFaces<Kokkos::View<Index*, Mem>> nbLab{fpar}, nbOff{foff}, nbDist{fdistF};
+    sweepToFixpoint("patch", [&](int k) {
+      kn::faceFrameSweep(space, geo, fpar, faceFrame, nbLab, nbOff, nbDist, k, changed);
+    });
+    const kn::FlatTies<Kokkos::View<Index*, Mem>> nbTie{ftie};
+    kn::faceFrameCheck(space, geo, faceLabs, slotsD, faceFrame, nbLab, nbTie, nbOff, nbDist, tstat);
+    Kokkos::parallel_for(
+        "nf::frame_nearest_flag", R1(space, 0, nt), KOKKOS_LAMBDA(std::size_t t) {
+          if (hasSeed(t) == 0)
+            tstat(t) |= kn::kFrameNearestSeed;
+        });
+    space.fence();
+  }
+  return {poff, foff, pstat, tstat};
+}
+
+inline NetworkFlow extract_network_flow_k(
+    const std::vector<float>& sdf_h, std::array<int, 3> resolution, std::array<float, 3> origin,
+    std::array<float, 3> spacing, const std::vector<double>& u_h, const std::vector<double>& v_h,
+    const std::vector<double>& w_h, const std::vector<double>& p_h, const std::vector<double>& ox_h,
+    const std::vector<double>& oy_h,
+    const std::vector<double>& oz_h,  // pass empty vectors for a fully-open (non-cut-cell) grid
+    std::array<double, 3> grad_p, const std::vector<int>* labels = nullptr,
+    bool face_table = false) {
+  namespace kn = kernels;
+  NetworkFlow out;
+  if (labels && labels->size() != sdf_h.size())
+    throw std::runtime_error("labels: " + std::to_string(labels->size()) +
+                             " values for a grid of " + std::to_string(sdf_h.size()) + " cells");
+  if (sdf_h.empty())
+    return out;
+  const I3 res{resolution[0], resolution[1], resolution[2]};
+  const GridGeo geo = GridGeo::of(res);
+  const std::size_t n = sdf_h.size();
+  Exec space;
+  using R1 = kn::R1;
+
+  Kokkos::View<float*, Mem> sdf("nf::sdf", n);
+  uploadVec(sdf_h, sdf);
+  FlowLabels fl = flowLabels(space, geo, sdf, resolution, spacing, labels);
+  if (fl.np == 0)
+    return out;
+  Kokkos::View<int*, Mem> seg = fl.seg, flowLab = fl.flowLab, peak = fl.peak;
+  int np = fl.np;
+  Kokkos::View<Pore*, Mem> poresD("nf::pores", np);
+  {
+    const float oxo = origin[0], oyo = origin[1], ozo = origin[2];
+    const float sx = spacing[0], sy = spacing[1], sz = spacing[2];
+    const GridGeo g = geo;
+    Kokkos::parallel_for(
+        "nf::centers", R1(space, 0, np), KOKKOS_LAMBDA(int k) {
+          int ix, iy, iz;
+          g.ownedCoords(peak(k), ix, iy, iz);
+          poresD(k) = kn::poreAt(g, sdf, {ix, iy, iz}, oxo, oyo, ozo, sx, sy, sz);
+        });
+    space.fence();
+  }
+  out.pores = downloadN(poresD, static_cast<std::size_t>(np));
+
+  // fields on device
+  auto upl = [&](const std::vector<double>& h, const char* nm, bool required) {
+    Kokkos::View<double*, Mem> d(nm, required || !h.empty() ? n : 0);
+    if (!h.empty())
+      uploadVec(h, d);
+    return d;
+  };
+  Kokkos::View<double*, Mem> u = upl(u_h, "nf::u", true), v = upl(v_h, "nf::v", true),
+                             w = upl(w_h, "nf::w", true), p = upl(p_h, "nf::p", true);
+  const kn::MacField<Kokkos::View<double*, Mem>> macD{u, v, w, p};
+  const bool hasOpen = !ox_h.empty();
+  Kokkos::View<double*, Mem> ox = upl(ox_h, "nf::ox", false), oy = upl(oy_h, "nf::oy", false),
+                             oz = upl(oz_h, "nf::oz", false);
+  const kn::FaceOpenness<Kokkos::View<double*, Mem>> openD{ox, oy, oz, hasOpen};
+
+  // pore-center pressures: trilinear interpolation of the cell-centered periodic p
+  Kokkos::View<double*, Mem> ppres("nf::ppres", np);
+  {
+    const float oxo = origin[0], oyo = origin[1], ozo = origin[2];
+    const float sx = spacing[0], sy = spacing[1], sz = spacing[2];
+    const GridGeo g = geo;
+    Kokkos::parallel_for(
+        "nf::pore_pressure", R1(space, 0, np), KOKKOS_LAMBDA(int k) {
+          const Pore po = poresD(k);
+          const double gp[3] = {(po.x - oxo) / sx, (po.y - oyo) / sy, (po.z - ozo) / sz};
+          ppres(k) = kn::trilinear(g, p, gp);
+        });
+    space.fence();
+  }
+  {
+    auto hv = downloadN(ppres, static_cast<std::size_t>(np));
+    out.pore_pressure.assign(hv.begin(), hv.end());
+  }
+
+  // per-patch throats: CCL over the interface faces, films attached to the nearest core patch
+  const std::size_t nf = 3 * n;
+  const InterfacePatches ip = interfacePatches(space, geo, flowLab, sdf, openD);
+  Kokkos::View<Index*, Mem> fpar = ip.fpar, fpair = ip.fpair, ftie = ip.ftie;
+  const kn::FaceLabels<decltype(fpar), decltype(ftie)> faceLabs{fpar, ftie};
+  const kn::ThroatSlots slots = throatSlotTable(space, fpar, fpair);
+  out.throats = slots.throats;
+  const std::size_t nt = out.throats.size();
+  Kokkos::View<Index*, Mem> keyD("nf::keys", nt);
+  Kokkos::View<int*, Mem> slotD("nf::slots", nt);
+  uploadVec(slots.keySorted, keyD);
+  uploadVec(slots.slotOf, slotD);
+  const kn::ThroatSlotsView<decltype(keyD), decltype(slotD)> slotsD{keyD, slotD, nt};
+
+  // min-image anchor per pore: its peak voxel (integer coordinates, so the periodic-image branch is
+  // deterministic)
+  const PeakAnchors anc = peakAnchors(peak, np, res, origin, spacing);
+  const kn::CoordColumns panc{anc.x, anc.y, anc.z};
+  const kn::PeakVoxels<Kokkos::View<int*, Mem>> pkD{anc.ixD, anc.iyD, anc.izD};
+
+  const MomentFrames frames = momentFrames(space, geo, resolution, sdf, fl, ip, pkD, slotsD);
+  Kokkos::View<Index*, Mem> poff = frames.poff, foff = frames.foff;
+  Kokkos::View<int*, Mem> pstat = frames.pstat, tstat = frames.tstat;
 
   // accumulate: openness-weighted MAC face fluxes over every flow-basin boundary face, plus the
-  // area-weighted throat centroid (min-imaged relative to the lower pore's anchor).
+  // area-weighted throat centroid (relative to the lower pore's anchor, in the moment frame).
   Kokkos::View<double*, Mem> Q("nf::Q", nt), A("nf::A", nt), resid("nf::resid", np);
   Kokkos::View<double*, Mem> Cx("nf::Cx", nt), Cy("nf::Cy", nt), Cz("nf::Cz", nt);
-  Kokkos::View<double*, Mem> ext("nf::ext", kn::kThroatExt * nt);
-  kn::throatFlux(space, geo, flowLab, u, v, w, p, ox, oy, oz, hasOpen, fpar, keyD, slotD, nt, ancXD,
-                 ancYD, ancZD, origin, spacing, resolution, Q, A, Cx, Cy, Cz, resid, ext);
+  Kokkos::View<double*, Mem> ext("nf::ext", kn::kThroatExt * nt), rins("nf::rins", nt);
+  Kokkos::deep_copy(rins, -Kokkos::Experimental::infinity_v<double>);
+  kn::throatFlux(space, geo, flowLab, sdf, macD, openD, faceLabs, slotsD, anc.xD, anc.yD, anc.zD,
+                 pkD, foff, tstat, origin, spacing, resolution, Q, A, Cx, Cy, Cz, resid, ext, rins);
   std::vector<double> hcx = downloadN(Cx, nt), hcy = downloadN(Cy, nt), hcz = downloadN(Cz, nt);
+  const kn::CoordColumns tcen{hcx, hcy, hcz};
   {
     auto hq = downloadN(Q, nt);
     auto ha = downloadN(A, nt);
@@ -475,34 +785,41 @@ inline NetworkFlow extract_network_flow_k(
   }
 
   // total-pressure drop per throat (throat-anchored two-leg min-image path)
-  out.throat_dp =
-      kn::throatPressureDrops(out.throats, out.pores, out.pore_pressure, out.throat_area, hcx, hcy,
-                              hcz, ancX, ancY, ancZ, spacing, resolution, grad_p);
+  out.throat_dp = kn::throatPressureDrops(out.throats, out.pores, out.pore_pressure,
+                                          out.throat_area, tcen, panc, spacing, resolution, grad_p);
 
   // per-pore volume means over the watershed segment's fluid cells (sdf > 0)
   std::vector<double> pacc;
+  std::vector<std::int64_t> pgyr;
   {
-    std::vector<int> pkx(np), pky(np), pkz(np);
-    for (int k = 0; k < np; ++k) {
-      pkx[k] = peakH[k] % res.x;
-      pky[k] = (peakH[k] / res.x) % res.y;
-      pkz[k] = peakH[k] / (res.x * res.y);
-    }
-    Kokkos::View<int*, Mem> pkXD("nf::pkX", np), pkYD("nf::pkY", np), pkZD("nf::pkZ", np);
-    uploadVec(pkx, pkXD);
-    uploadVec(pky, pkYD);
-    uploadVec(pkz, pkZD);
     Kokkos::View<double*, Mem> acc("nf::pvol", std::size_t(kn::kPoreVol) * np);
-    kn::poreVolume(space, geo, seg, sdf, u, v, w, p, pkXD, pkYD, pkZD, np, resolution, acc);
+    Kokkos::View<std::int64_t*, Mem> gyr("nf::pgyr", std::size_t(kn::kPoreGyr) * np);
+    kn::poreVolume(space, geo, seg, sdf, macD, poff, np, acc, gyr);
     pacc = downloadN(acc, std::size_t(kn::kPoreVol) * np);
+    pgyr = downloadN(gyr, std::size_t(kn::kPoreGyr) * np);
   }
-  auto ps = kn::poreVolumeStats(pacc, np, spacing, ancX, ancY, ancZ);
-  auto dpMean =
-      kn::throatPressureDrops(out.throats, ps.cx, ps.cy, ps.cz, ps.mean_pressure, out.throat_area,
-                              hcx, hcy, hcz, ancX, ancY, ancZ, spacing, resolution, grad_p);
-  auto te = kn::throatExtras(out.throats, downloadN(ext, kn::kThroatExt * nt), out.throat_area, hcx,
-                             hcy, hcz, ancX, ancY, ancZ);
-  assignExtras(out, std::move(te), std::move(ps), std::move(dpMean));
+  auto ps = kn::poreVolumeStats(pacc, pgyr, np, spacing, panc);
+  const kn::CoordColumns ppos{ps.cx, ps.cy, ps.cz};
+  auto dpMean = kn::throatPressureDrops(out.throats, ppos, ps.mean_pressure, out.throat_area, tcen,
+                                        panc, spacing, resolution, grad_p);
+  const auto hext = downloadN(ext, kn::kThroatExt * nt);
+  auto te = kn::throatExtras(out.throats, hext, out.throat_area, out.throat_flow, tcen, panc);
+  auto legs =
+      kn::throatLegs(out.throats, ppos, hext, out.throat_area, tcen, panc, spacing, resolution);
+  assignExtras(out, std::move(te), std::move(ps), std::move(dpMean), std::move(legs),
+               downloadN(rins, nt));
+  assignFrameStatus(out, downloadN(tstat, nt), downloadN(pstat, static_cast<std::size_t>(np)));
+  {  // film-tie counters
+    Kokkos::View<int*, Mem> tcount("nf::tie_count", nt);
+    Kokkos::View<int, Mem> ntie("nf::tie_total");
+    kn::throatTieFaces(space, geo, faceLabs, slotsD, tcount, ntie);
+    out.throat_tie_faces = downloadN(tcount, nt);
+    out.num_tie_faces = readScalar(ntie);
+  }
+  if (face_table) {  // read-only, after every P7 output above
+    out.has_face_table = true;
+    kn::patchFaceTable(space, geo, faceLabs, slotsD, out.face_fid, out.face_patch, out.face_mult);
+  }
   return out;
 }
 
