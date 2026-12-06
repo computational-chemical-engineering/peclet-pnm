@@ -1,8 +1,8 @@
 """ctest pnm_netsolve: the single-rank junction-law solve (docs/network_solve.md) against the
 reference oracle on a small fixture (G6.1-small, G6.5-small) and bitwise run-to-run (G6.2-small).
 
-tests/data/netsolve_fixture.npz is written by the A7 study's scripts/junction/wo8p_fixture.py (oracle
-analysis/junction/oracle.py): a 3x3x3 periodic lattice network (+ diagonals, a parallel throat, a dead end, a
+tests/data/netsolve_fixture.npz holds the inputs and the solutions of an independent reference implementation of
+the solve (the oracle): a 3x3x3 periodic lattice network (+ diagonals, a parallel throat, a dead end, a
 two-pore non-wrapping component, an isolated pore), random family-v2 coefficients under P1 and P2, two drives.
 
 Criteria (G6.1, G6.5): max|dq|/max|q| <= 1e-10, U rel <= 1e-12, Newton count +-1, adjoint z_q rel <= 1e-9;
