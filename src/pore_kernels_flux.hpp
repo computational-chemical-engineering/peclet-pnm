@@ -79,10 +79,26 @@ KOKKOS_INLINE_FUNCTION void faceAnchorOffset(const int io[3], int d, float sx, f
   dd[2] = (io[2] + (d == 2 ? 0.5 : 0.0)) * double(sz);
 }
 
+/// The pore anchors throatFlux reads per pore (index = label - 1): the peak voxel's centre in
+/// physical coordinates `x`, `y`, `z` and its integer global coordinates `pk`.
+template <class AncView, class PkView>
+struct PoreAnchors {
+  AncView x, y, z;
+  PeakVoxels<PkView> pk;
+};
+
+/// The sums throatFlux accumulates into (zeroed by the caller, `rins` preset to -inf): per throat
+/// the flow `Q`, open area `A` and centroid sums `Cx`, `Cy`, `Cz`; per pore the residual `resid`;
+/// the throat sums `ext` (kThroatExt*nt) and the inscribed radius `rins` per throat.
+template <class AccView>
+struct ThroatAccumulators {
+  AccView Q, A, Cx, Cy, Cz, resid, ext, rins;
+};
+
 /// Accumulate over every owned +face where the flow-basin label changes: the openness-weighted
 /// MAC flux o·u·A into the per-pore residual (signed) and, for interface faces of a throat patch,
 /// into the throat's flow (positive lower -> higher label), open area and area-weighted centroid
-/// (relative to the LOWER pore's peak-voxel anchor `anc{X,Y,Z}`, in the periodic image of the
+/// (relative to the LOWER pore's peak-voxel anchor `anc.{x,y,z}`, in the periodic image of the
 /// integer face offset below — integer-derived, so the image branch is deterministic under FMA
 /// wobble; a patch in the old frame (`tstat & kFrameOld`) keeps the float min-image). `ext`
 /// (kThroatExt*nt, zeroed) takes, per throat face of open-area weight w0 = o·A and oriented normal
@@ -93,7 +109,7 @@ KOKKOS_INLINE_FUNCTION void faceAnchorOffset(const int io[3], int d, float sx, f
 /// expressions).
 /// Face-position moments (ext 8..19, the junction-law outputs): the face offset d from the
 /// throat anchor is INTEGER-anchored — the face's cell minus the lower pore's peak voxel
-/// `pk{X,Y,Z}` (global coords) as unwrapped by connectivity (`foff`, the moment frame; the
+/// `anc.pk` (global coords) as unwrapped by connectivity (`foff`, the moment frame; the
 /// integer min-image to [-n/2, n/2) per axis when the patch keeps the old frame), plus the
 /// in-cell fraction 1/2 along the face normal, times the spacing — so no float image decision
 /// enters. `rins` (nt, preset to -inf) takes the max over the throat's faces of
@@ -108,12 +124,15 @@ template <class Geo, class LabView, class SdfView, class FieldView, class OpenVi
 inline void throatFlux(const Exec& space, const Geo& geo, const LabView& flowLab,
                        const SdfView& sdf, const MacField<FieldView>& mac,
                        const FaceOpenness<OpenView>& fo, const FaceLabels<FaceLabView, TieView>& fl,
-                       const ThroatSlotsView<KeyView, SlotView>& ts, const AncView& ancX,
-                       const AncView& ancY, const AncView& ancZ, const PeakVoxels<PkView>& pk,
-                       const FOffView& foff, const StatView& tstat, std::array<float, 3> origin,
-                       std::array<float, 3> spacing, std::array<int, 3> gdims, const AccView& Q,
-                       const AccView& A, const AccView& Cx, const AccView& Cy, const AccView& Cz,
-                       const AccView& resid, const AccView& ext, const AccView& rins) {
+                       const ThroatSlotsView<KeyView, SlotView>& ts,
+                       const PoreAnchors<AncView, PkView>& anc, const FOffView& foff,
+                       const StatView& tstat, std::array<float, 3> origin,
+                       std::array<float, 3> spacing, std::array<int, 3> gdims,
+                       const ThroatAccumulators<AccView>& acc) {
+  const AncView ancX = anc.x, ancY = anc.y, ancZ = anc.z;
+  const PeakVoxels<PkView>& pk = anc.pk;
+  const AccView Q = acc.Q, A = acc.A, Cx = acc.Cx, Cy = acc.Cy, Cz = acc.Cz, resid = acc.resid,
+                ext = acc.ext, rins = acc.rins;
   const Geo g = geo;
   const auto ox = fo.ox, oy = fo.oy, oz = fo.oz;
   const bool hasOpen = fo.on;

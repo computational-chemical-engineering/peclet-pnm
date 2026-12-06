@@ -762,9 +762,11 @@ inline NetworkFlow extract_network_flow_mpi(
     // p on the exchanged g=1 block: the face pressure reads the +d neighbour (may be a ghost)
     View<double> pE = stageD(p_h, true);
     const kn::MacField<View<double>> macE{uE, vE, wE, pE};
-    kn::throatFlux(space, geo, flowLab, sdfE, macE, openE, faceLabs, slotsD, pa.ancXD, pa.ancYD,
-                   pa.ancZD, pkD, foff, tstat, origin, spacing, gdims, Q, A, Cx, Cy, Cz, resid, ext,
-                   rins);
+    const kn::PoreAnchors<decltype(pa.ancXD), Kokkos::View<int*, Mem>> ancD{pa.ancXD, pa.ancYD,
+                                                                            pa.ancZD, pkD};
+    const kn::ThroatAccumulators<decltype(Q)> fluxAcc{Q, A, Cx, Cy, Cz, resid, ext, rins};
+    kn::throatFlux(space, geo, flowLab, sdfE, macE, openE, faceLabs, slotsD, ancD, foff, tstat,
+                   origin, spacing, gdims, fluxAcc);
     // per-pore volume sums over the owned fluid cells of each watershed segment (u_c reaches
     // +1, inside the exchanged uE/vE/wE ring)
     View<double> pvol("pnm::nfmpi::pvol", std::size_t(kn::kPoreVol) * np);
