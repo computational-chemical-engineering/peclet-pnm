@@ -586,3 +586,80 @@ inline FramesMpi momentFramesMpi(
   }
   return fr;
 }
+
+// the four halo engines of extract_network_flow_mpi's g=1 block, one per field type, initialized in
+// this order from the block's topology
+struct FlowHalosMpi {
+  peclet::core::halo::GridHalo<float> f;
+  peclet::core::halo::GridHalo<Index> i;
+  peclet::core::halo::GridHalo<int> s;
+  peclet::core::halo::GridHalo<double> d;
+  explicit FlowHalosMpi(const peclet::core::halo::GridHaloTopology<3>& topo) {
+    f.init(topo);
+    i.init(topo);
+    s.init(topo);
+    d.init(topo);
+  }
+};
+
+// 3. flow-basin labels for EVERY cell of the extended block (ghosts exchanged by `haloS`): the
+// supplied labels (`supplied`: segE holds them; collective throw on a negative one), else the LABEL
+// propagated along the steepest-ascent forest
+inline peclet::core::View<int> flowBasinLabelsMpi(const FlowBlockMpi& blk,
+                                                  peclet::core::View<float> sdfE,
+                                                  peclet::core::View<int> segE, bool supplied,
+                                                  peclet::core::halo::GridHalo<int>& haloS) {
+  namespace dm = detail_mpi;
+  namespace kn = kernels;
+  using peclet::core::View;
+  using R1 = kn::R1;
+  const Exec& space = blk.space;
+  const BlockGeo& geo = blk.geo;
+  const MPI_Comm comm = blk.comm;
+  const std::size_t nExt = geo.numExt();
+  View<int> flowLab;
+  if (supplied) {
+    // supplied labels: they ARE the flow basins of every cell (segE, ghosts exchanged)
+    int mn = kn::minLabel(space, geo, segE), gmn = 0;
+    MPI_Allreduce(&mn, &gmn, 1, MPI_INT, MPI_MIN, comm);
+    if (gmn < 0)
+      throw std::runtime_error("labels: negative label " + std::to_string(gmn) +
+                               " (pores are 1..N, 0 = none)");
+    flowLab = segE;
+  } else {
+    View<Index> labWork("pnm::nfmpi::labWork", nExt);
+    {
+      Kokkos::deep_copy(labWork, Index(-1));  // ghosts: "finalized, label 0" until exchanged
+      kn::forestInit(
+          space, geo, sdfE, labWork, KOKKOS_LAMBDA(Index ci) { return sdfE(ci) <= 0.0f; },
+          KOKKOS_LAMBDA(Index ci, Index) { return -(Index(segE(ci)) + 1); },  // pore: own label
+          KOKKOS_LAMBDA(Index, Index) { return Index(-1); });  // solid max: label 0 (excluded)
+      dm::resolveToFixpoint(space, geo, blk.haloI, labWork, comm, "flow-basin resolution");
+    }
+    flowLab = View<int>("pnm::nfmpi::flowLab", nExt);
+    Kokkos::parallel_for(
+        "pnm::nfmpi::basin_label", R1(space, 0, nExt),
+        KOKKOS_LAMBDA(std::size_t e) { flowLab(e) = int(-labWork(e) - 1); });
+    space.fence();
+    haloS.exchange(flowLab);
+  }
+  return flowLab;
+}
+
+// the peak-voxel anchors as integer global coords on the device (throat moments, pore volume sums)
+inline kernels::PeakVoxels<Kokkos::View<int*, Mem>> peakVoxelsMpi(const PoreAnchorsMpi& pa,
+                                                                  int np) {
+  Kokkos::View<int*, Mem> pkXD("pnm::nfmpi::pkX", np), pkYD("pnm::nfmpi::pkY", np),
+      pkZD("pnm::nfmpi::pkZ", np);
+  uploadVec(pa.pkx, pkXD);
+  uploadVec(pa.pky, pkYD);
+  uploadVec(pa.pkz, pkZD);
+  return {pkXD, pkYD, pkZD};
+}
+
+// the global sum of a rank-local device array into the host vector h (h.size() values)
+inline void allreduceSum(const peclet::core::View<double>& d, std::vector<double>& h,
+                         MPI_Comm comm) {
+  auto loc = downloadN(d, h.size());
+  MPI_Allreduce(loc.data(), h.data(), int(h.size()), MPI_DOUBLE, MPI_SUM, comm);
+}
