@@ -11,6 +11,7 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -630,6 +631,14 @@ struct NetworkRowsOut {
   long interior = 0, selfloop = 0, unresolved = 0, nopatch = 0;
   long wt_resorted = 0;  ///< S2: 1 if the window index order was not sorted-key order (re-sorted)
   long map_moved = 0;    ///< patches whose v3_map2.match P7 slot differs from their own slot
+  /// Distances of the row tests that read float sums to their thresholds (counters["margins"]):
+  /// read beside each test, never part of it; +inf when no row takes the test.
+  struct Margins {
+    double lam2 = std::numeric_limits<double>::infinity();  ///< |lambda_2/h_min^2 - 1/3|, 4/5
+    double half = std::numeric_limits<double>::infinity();  ///< |frac(d/L) - 1/2|, rowLabels
+    double nv_wt = std::numeric_limits<double>::infinity();       ///< nv/Wt, voxelForm's n test
+    double nv_wt_log = std::numeric_limits<double>::infinity();   ///< |log10(nv/Wt) + 12|
+  } margins;
 };
 
 /// P10, host, replicated (morse_net3.build 447-689, v3_map2.labels 209-298): window images by

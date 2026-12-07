@@ -48,6 +48,17 @@ double nrmP10(const double* v) {
   return std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
 }
 
+/// |x - floor(x) - 1/2|: how far a round-to-nearest of x is from its tie (counters["margins"]).
+double halfGap(double x) {
+  return std::fabs(x - std::floor(x) - 0.5);
+}
+
+/// Folds the half-gaps of mi(v)'s three quotients v[a] / L[a] into gap (a read beside mi).
+void imageGap(const double* v, const double* L, double& gap) {
+  for (int a = 0; a < 3; ++a)
+    gap = std::min(gap, halfGap(v[a] / L[a]));
+}
+
 }  // namespace
 
 std::vector<std::int64_t> patchOrder(const PatchesOut& po) {
@@ -293,10 +304,12 @@ static void rowResidual(long Ag, long Bg, const std::int64_t* kg, double Lb, con
   }
 }
 
-/// v3_map2.labels of a row: q, W, K, A^vox, c^vox, M1 in ascending patch index (x-y-z).
+/// v3_map2.labels of a row: q, W, K, A^vox, c^vox, M1 in ascending patch index (x-y-z). gap takes
+/// the half-gaps of every image and map decision on the P7 centroids (read beside each decision).
 static void rowLabels(const std::vector<long>& ks, long Ag, const std::vector<std::size_t>& midx,
                       const NetworkInputs& in, const std::vector<PatchRec>& PR, double Lb,
-                      const auto& Xs, const auto& mi, NetRow& row) {
+                      const auto& Xs, const auto& mi, NetRow& row, double& gap) {
+  const double* Lv = in.L.data();
   if (ks.empty()) {
     for (int a = 0; a < 3; ++a)
       row.cvox[a] = Xs(Ag, a) + row.legs[0][a];  // c_t (label-inert)
@@ -319,16 +332,19 @@ static void rowLabels(const std::vector<long>& ks, long Ag, const std::vector<st
       for (int a = 0; a < 3; ++a)
         v[a] = cz(k, a) - ref[a];
       mi(v, t);
+      imageGap(v, Lv, gap);
       for (int a = 0; a < 3; ++a)
         sAr[a] += in.area[k] * t[a];
       for (int a = 0; a < 3; ++a)
         v[a] = cz(k, a) - Xs(Ag, a);
       mi(v, lA[j].data());
+      imageGap(v, Lv, gap);
       for (int a = 0; a < 3; ++a) {
         const double rA = std::nearbyint((cz(k, a) - Xs(Ag, a)) / Lb);
         if (j == 0)
           rA0[a] = rA;
         I2 |= std::nearbyint((cz(k, a) - ref[a]) / Lb) != rA - rA0[a];
+        gap = std::min({gap, halfGap((cz(k, a) - Xs(Ag, a)) / Lb), halfGap((cz(k, a) - ref[a]) / Lb)});
         if (PR[s7].delta[0][a] || PR[s7].delta[1][a])
           I1 = true;
       }
@@ -345,8 +361,10 @@ static void rowLabels(const std::vector<long>& ks, long Ag, const std::vector<st
       lAgm[a] /= row.Avox;
     }
     for (std::size_t j = 0; j < ks.size(); ++j)
-      for (int a = 0; a < 3; ++a)
+      for (int a = 0; a < 3; ++a) {
         C3 |= !(std::fabs(lA[j][std::size_t(a)] - lAgm[a]) < 0.5 * Lb);
+        gap = std::min(gap, std::fabs(std::fabs(lA[j][std::size_t(a)] - lAgm[a]) / Lb - 0.5));
+      }
     row.map_fails = std::int8_t((I1 ? 1 : 0) | (I2 ? 2 : 0) | (C3 ? 4 : 0));
     if (row.map_fails)
       for (int a = 0; a < 3; ++a)
@@ -357,6 +375,7 @@ static void rowLabels(const std::vector<long>& ks, long Ag, const std::vector<st
       for (int a = 0; a < 3; ++a)
         v[a] = cz(k, a) - row.cvox[a];
       mi(v, t);
+      imageGap(v, Lv, gap);
       for (int a = 0; a < 3; ++a)
         row.M1[a] += in.M1_zyx[3 * k + std::size_t(2 - a)] +
                      in.q[k] * (row.map_fails ? lA[j][std::size_t(a)] - lAgm[a] : t[a]);
@@ -653,6 +672,20 @@ static void pairRow(long Ag, long Bg,
       row.why.push_back(c->why);
 }
 
+/// counters["margins"] of a row (reads after the row's tests): the status 4/5 test of pairRow on
+/// row.lam2 (voxelStats' lambda_2 / h_min^2 of the same group moment), and, for a row voxelForm
+/// built (vform), its n test nv >= 1e-12 Wt as nv / Wt (nv = row.area).
+static void rowMargins(bool vform, const VoxelGroup& g, const NetRow& row, NetworkRowsOut& o) {
+  NetworkRowsOut::Margins& m = o.margins;
+  if (row.window < 0 && (row.status == 4 || row.status == 5))
+    m.lam2 = std::min(m.lam2, std::fabs(row.lam2 - 1.0 / 3.0));
+  if (vform) {
+    const double r = row.area / g.Wt;
+    m.nv_wt = std::min(m.nv_wt, r);
+    m.nv_wt_log = std::min(m.nv_wt_log, std::fabs(std::log10(r) + 12.0));
+  }
+}
+
 NetworkRowsOut networkRows(const NetworkInputs& in) {
   const NetworkIds& ids = *in.ids;
   const std::vector<WindowRec>& WR = *in.windows;
@@ -774,9 +807,10 @@ NetworkRowsOut networkRows(const NetworkInputs& in) {
       pairRow(Ag, Bg, members, in, mi, Xp, Wh2, g, row);
     }
     voxelStats(ks, g.mom, g.Wt, g.vmax, in, row);
+    rowMargins(wi < 0 || ro.verdict[std::size_t(wi)] != kRayPass, g, row, o);
     rowResidual(Ag, Bg, kg, Lb, Xs, row, o);
     // ---- v3_map2.labels: q, W, K, A^vox, c^vox, M1 in ascending patch index (x-y-z)
-    rowLabels(ks, Ag, midx, in, PR, Lb, Xs, mi, row);
+    rowLabels(ks, Ag, midx, in, PR, Lb, Xs, mi, row, o.margins.half);
     for (const long k : ks)
       o.patch_row[std::size_t(k)] = long(o.row.size());
     o.row.push_back(std::move(row));

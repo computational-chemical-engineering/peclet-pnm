@@ -452,6 +452,28 @@ static void networkPublic(pm::NetworkRowsOut&& o, const pm::PatchesOut& po,
   cnt["network"] = nc;
 }
 
+/// counters["margins"]: the smallest distance of each test that reads a float sum to its threshold
+/// (NaN: no row or window takes it). lam2: |lambda_2 / h_min^2 - 1/3| over the status 4/5 rows;
+/// map_half: |frac(d/L) - 1/2| over P10's image and map decisions on the P7 centroids; nv_wt: nv/Wt
+/// of voxelForm's n test (threshold 1e-12) and nv_wt_log10: |log10(nv/Wt) + 12|; ovl_h: P8's G-OVL
+/// verdict E <= nv - 2 h_max as |window_ovl_margin + 2 h_max| / h_max over the finite margins.
+static void marginsPublic(const pm::NetworkRowsOut::Margins& m, const pm::RaysOut& ro,
+                          double h_max, nb::dict& cnt) {
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  auto val = [&](double x) { return std::isinf(x) ? nan : x; };
+  double ovl = std::numeric_limits<double>::infinity();
+  for (const double mg : ro.margin)
+    if (std::isfinite(mg))
+      ovl = std::min(ovl, std::fabs(mg + 2.0 * h_max) / h_max);
+  nb::dict d;
+  d["lam2"] = val(m.lam2);
+  d["map_half"] = val(m.half);
+  d["nv_wt"] = val(m.nv_wt);
+  d["nv_wt_log10"] = val(m.nv_wt_log);
+  d["ovl_h"] = val(ovl);
+  cnt["margins"] = d;
+}
+
 /// The staged P10's ids: P7's pores and merge (R), and the given windows' kinds and pre-merge ends.
 static pm::NetworkIds stagedNetworkIds(const PatchesRun& R, const std::vector<std::int8_t>& wkind,
                                        const std::vector<std::int32_t>& wpre, std::size_t m) {
@@ -1030,6 +1052,7 @@ static nb::dict morsePublic(
   pm::NetworkRowsOut no =
       runP10(po, mr.ids, mr.windows, mr.contacts, ro, mr.rin, mr.xoff, mr.wanc, n7, mr.gd, mr.h,
              mr.corner, mr.L, mr.h_min, mr.h_max, mpi ? nullptr : mr.merged.data(), std::move(lq));
+  marginsPublic(no.margins, ro, mr.h_max, cnt);
   networkPublic(std::move(no), po, mr.windows, mr.h, mr.d, cnt);
   secs["p10"] = std::chrono::duration<double>(std::chrono::steady_clock::now() - t10).count();
   // P11: sub-voxel moments about X_p = premerge_X[pore_rep - 1]
