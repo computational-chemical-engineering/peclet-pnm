@@ -545,6 +545,24 @@ KOKKOS_INLINE_FUNCTION void markSlotsWrapping(const StatView& tstat, const int s
       Kokkos::atomic_or(&tstat(slot[t]), kFrameWraps);
 }
 
+/// bad[t] |= (patch label s[t] is a label of the neighbour face (e2, d2)): its primary label l2 or
+/// one of its tie labels `nbTie(e2, d2, j)` (faceFrameCheck, a face off its step).
+template <class NbTie>
+KOKKOS_INLINE_FUNCTION void markTieMembers(int m, Index l2, const Index s[kTieCap],
+                                           const NbTie& nbTie, Index e2, int d2,
+                                           bool bad[kTieCap]) {
+  for (int t = 0; t < m; ++t) {
+    bool member = l2 == s[t];
+    for (int j = 0; j < kTieExtra && !member; ++j) {
+      const Index lj = nbTie(e2, d2, j);
+      if (lj < 0)
+        break;
+      member = lj == s[t];
+    }
+    bad[t] = bad[t] || member;
+  }
+}
+
 /// Patch frame check: `tstat(slot)` |= kFrameUnreached for an unreached face of a patch, and
 /// kFrameWraps for two reached adjacent faces of the same patch whose offsets differ from their
 /// step (connected to its own periodic image, or seeded from two images of its pore). A film tie
@@ -604,16 +622,7 @@ inline void faceFrameCheck(const Exec& space, const Geo& geo,
                       o2[0] == of[0] + dx && o2[1] == of[1] + dy && o2[2] == of[2] + dz;
                   if (step)
                     continue;
-                  for (int t = 0; t < m; ++t) {
-                    bool member = l2 == s[t];
-                    for (int j = 0; j < kTieExtra && !member; ++j) {
-                      const Index lj = nbTie(e2, d2, j);
-                      if (lj < 0)
-                        break;
-                      member = lj == s[t];
-                    }
-                    bad[t] = bad[t] || member;
-                  }
+                  markTieMembers(m, l2, s, nbTie, e2, d2, bad);
                 }
               }
           markSlotsWrapping(tstat, slot, bad, m);
