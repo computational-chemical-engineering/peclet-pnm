@@ -14,7 +14,8 @@ from peclet.pnm import _pnm
 
 STUB = Path(__file__).resolve().parents[2] / "packaging" / "_pnm.pyi"
 # Bound only under PECLET_PNM_MPI (src/pnm_bindings.cpp).
-MPI_ONLY = {"mpi_block", "extract_pore_network_mpi", "extract_network_flow_mpi"}
+MPI_ONLY = {"mpi_block", "extract_pore_network_mpi", "extract_network_flow_mpi",
+            "DistributedNetworkFlowState", "DistributedNetworkFlowState.adjoint"}
 
 
 def _public(name):
