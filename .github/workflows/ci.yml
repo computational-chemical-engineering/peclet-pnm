@@ -105,8 +105,9 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -y cmake ninja-build libomp-dev g++ python3-dev python3-pip \
-            libopenmpi-dev openmpi-bin
+            libopenmpi-dev openmpi-bin python3-mpi4py
           python3 -m pip install "nanobind==${NANOBIND_VERSION}" numpy pytest
+          python3 -c "import mpi4py; print('mpi4py', mpi4py.__version__)"
 
       - name: Cache Kokkos install
         id: kokkos-cache
