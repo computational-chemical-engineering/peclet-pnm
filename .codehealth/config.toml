@@ -41,7 +41,8 @@ name = "user"
 paths = ["*.py", "src/*_bindings.cpp", "src/*_bindings*.hpp"]
 [[zones]]
 name = "device"
-paths = ["src/pore_kernels.hpp"]
+paths = ["src/pore_kernels.hpp", "src/pore_kernels_base.hpp", "src/pore_kernels_segment.hpp", "src/pore_kernels_faces.hpp",
+         "src/pore_kernels_frames.hpp", "src/pore_kernels_flux.hpp"]
 [[zones]]
 name = "device"
 markers = ["KOKKOS_INLINE_FUNCTION", "KOKKOS_FUNCTION", "KOKKOS_FORCEINLINE_FUNCTION", "KOKKOS_LAMBDA",
