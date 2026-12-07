@@ -66,6 +66,15 @@ inline void faceInit(const Exec& space, const Geo& geo, const LabView& flowLab, 
   space.fence();
 }
 
+/// The root of x's tree in the CCL forest `parent` (walk to the self-parented node).
+template <class ParentView, class L>
+KOKKOS_INLINE_FUNCTION L cclRoot(const ParentView& parent, L x) {
+  L r = x;
+  while (r != parent(r))
+    r = parent(r);
+  return r;
+}
+
 /// One union sweep of the face CCL over the faces with parent >= 0 (same pair key + adjacency;
 /// owned-owned adjacency only, see cclMergeMarkers).
 template <class Geo, class ParentView, class PairView, class FlagView>
@@ -94,12 +103,8 @@ inline void faceMerge(const Exec& space, const Geo& geo, const ParentView& paren
                     continue;
                   if (!facesAdjacent(dx, dy, dz, d, d2))
                     continue;
-                  L rm = L(f);
-                  while (rm != parent(rm))
-                    rm = parent(rm);
-                  L rn = L(f2);
-                  while (rn != parent(rn))
-                    rn = parent(rn);
+                  const L rm = cclRoot(parent, L(f));
+                  const L rn = cclRoot(parent, L(f2));
                   if (rm != rn) {
                     const L sml = rm < rn ? rm : rn, lrg = rm < rn ? rn : rm;
                     Kokkos::atomic_min(&parent(lrg), sml);
