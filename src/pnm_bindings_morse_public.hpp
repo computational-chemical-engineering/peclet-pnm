@@ -917,6 +917,23 @@ static void mergedLabelQuery(std::function<std::vector<long>(const std::vector<l
 }
 #endif
 
+/// counters["film_tie_partial"] (this rank's owned faces): the film-tie faces of which some but not
+/// all labels of S_f are a patch (0 < #slots < m), whose q/m and w0/m throatFlux drops for each
+/// label without one. Read off P7's face table: one row per (face, label with a slot), the rows of
+/// a face consecutive, each carrying m = |S_f|.
+static long filmTiePartial(const std::vector<std::int64_t>& fid,
+                           const std::vector<std::int8_t>& mult) {
+  long n = 0;
+  for (std::size_t r = 0; r < fid.size();) {
+    std::size_t e = r + 1;
+    while (e < fid.size() && fid[e] == fid[r])
+      ++e;
+    n += long(e - r) < long(mult[r]) ? 1 : 0;
+    r = e;
+  }
+  return n;
+}
+
 /// The public entry's morse branch (M.4.1): P0-P6 (morseRun), then P7 = the existing labels=
 /// body on the merged labels; P7's outputs are returned under "pnm_" + their name (the study
 /// map's names for pnm's per-patch outputs). global_shape_zyx set: the MPI entry.
@@ -994,6 +1011,7 @@ static nb::dict morsePublic(
   for (auto [k, val] : nd)
     mr.d[("pnm_" + nb::cast<std::string>(k)).c_str()] = val;
   nb::dict cnt = nb::borrow<nb::dict>(mr.d["counters"]);
+  cnt["film_tie_partial"] = allSum(filmTiePartial(face_fid, face_mult), mpi);
   nb::dict secs = nb::borrow<nb::dict>(cnt["seconds"]);
   secs["p7"] = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   // P8 (M.1.6): rays, features, cap, G-OVL per window of the P5 table (window index order)
