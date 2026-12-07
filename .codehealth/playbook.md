@@ -61,6 +61,18 @@ Evidence (filled by consolidation from the run log, never by hand):
 - launch-params-struct:
 - dedup-binding-glue:
 
+Evidence, campaign pnm-k1 (WO-49, post-merge K package on c556119; `codehealth stats --campaign pnm-k1` over
+`.codehealth/runs/pnm-k1.jsonl`): 4 steps, recipes split-file-by-topic, extract-host-stage, launch-params-struct,
+extract-kernel-phase, 1 try each. All four are logged gate-fail on the `state_hash` tier only (TIMEOUT after 900 s
+at the base build, machine load 45-50) and accepted on GATE11 (host 97/97 and CUDA 64/64 bitwise against c556119,
+G-sass and G-fma clean) plus identical nb_signatures; no hash difference anywhere.
+- extract-kernel-phase in device kernels: screen every candidate with the CUDA build + `sass_gate.py` first. Passed
+  (SASS identical): a helper holding one whole inner loop of a kernel whose only capture it reads is passed in
+  (face_frame_check markTieMembers), a pure query helper (face_merge cclRoot). Failed (parked, SASS changed; REG and
+  STACK unchanged in all): a helper ending in atomics (throat_flux faceMomentSums: DMUL+3; face_merge
+  unionFaceRoots: MOV+5 NOP+3), local q[3]/v[3] arrays in a 17-kernel inline function (leafDistance), and an
+  aggregate of references with a team reduction inside a helper (rays RayFan). Branches `k-parked-*`.
+
 ## Anti-patterns (review rejects)
 
 - **Keep-out breach**: a rename, move or re-signature of a flow-mapping stage kernel, or any edit in the
