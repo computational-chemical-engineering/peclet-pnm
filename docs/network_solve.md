@@ -138,3 +138,29 @@ connected component, fixed by `sum_p V_p pi_p = 0`.
   of the default output.
 - **Morse route on CUDA.** The window solves are a tolerance class (saddle positions agree to about `1e-9 h_min`
   across backends); integer outputs are equal.
+
+
+## Reproducibility of the Morse route
+
+- **Measured, not by construction.** On one backend, across rank counts (host 1, 2, 4; CUDA 1, 2), host thread
+  counts and repeated runs, the Morse route's integer outputs (labels, merges, windows, throats, statuses, images,
+  counts), its per-point floats (ascent ends, saddles, rays and the ray features) and the sub-voxel pore volumes
+  have been measured bitwise equal; between the host and CUDA backends the integer outputs are equal and the window
+  solves are a tolerance class (see Known limits). The float sums are not bitwise: the `pnm_` per-throat sums (`q`,
+  `W`, `K`, the flux moment), the voxel-row area, centroid and area moment, and the sub-voxel first and second pore
+  moments are atomic sums and agree to about `1e-12` relative.
+- **Host runs** are bitwise run to run, every output, only with one OpenMP thread; with several, the float sums
+  above change in their last bits from run to run.
+- **Decisions that read float sums.** A few discrete outputs compare such a sum, or a value within an ulp of its
+  threshold, with a fixed threshold, and would flip at a tie within round-off: the status 4 to 5 test
+  `lambda_2 / h_min^2 >= 1/3` on a voxel row's second moment; the image choices and the `map_fails` bits, which
+  round `d / L` of the pore-throat centroid offsets; the fallback of a voxel row's normal (`nv >= 1e-12 W`); and the
+  window overlap verdict (`E <= nv - 2 h_max`, ray verdict 2). This is why the integer equality above is a
+  measurement rather than a guarantee.
+- **`counters["margins"]`** reports, per call, how far each of those tests was from its tie: `lam2`
+  (`|lambda_2 / h_min^2 - 1/3|` over the status 4 and 5 rows), `map_half` (`|frac(d / L) - 1/2|` over the image and
+  map decisions), `nv_wt` (the smallest `nv / W`) with `nv_wt_log10` (`|log10(nv / W) + 12|`), and `ovl_h`
+  (`|window_ovl_margin + 2 h_max| / h_max`); NaN when no row or window takes the test. A margin far above round-off
+  (say `1e-10`) means no discrete output of that call can depend on summation order.
+- **`counters["film_tie_partial"]`** counts the film faces tied between several patches of which some, but not all,
+  labels are a throat; such a face would lose the share of the missing ones. It is expected to be 0.
