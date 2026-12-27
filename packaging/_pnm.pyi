@@ -26,7 +26,7 @@ class SDFReader:
     @staticmethod
     def read_vti(arg: str, /) -> tuple:
         """
-        Reads a VTI (VTK ImageData) SDF volume. Returns the tuple (sdf, origin_zyx, spacing_zyx), in that order: sdf a float32 (Nz,Ny,Nx) C-order array over the reader's buffer (no copy), origin_zyx and spacing_zyx the z-y-x lists of the grid origin and cell size (float64).
+        Reads a VTI (VTK ImageData) SDF volume. Returns the tuple (sdf, origin_zyx, spacing_zyx), in that order: sdf a float32 (Nz,Ny,Nx) C-order array over the reader's buffer (no copy), origin_zyx and spacing_zyx the z-y-x lists of the file's Origin (the position of the first value; 0 when absent) and Spacing (float64). Raises RuntimeError on a header whose WholeExtent, Origin or Spacing does not hold its numbers.
         """
 
 class Pore:

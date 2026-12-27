@@ -3,6 +3,7 @@
 #include "sdf_reader.h"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -22,6 +23,19 @@ std::string get_attribute_value(const std::string &content, const std::string &a
     return "";
 
   return content.substr(start, end - start);
+}
+
+// The first N numbers of an attribute's text; throws when there are fewer, so that a malformed
+// header never leaves a number unset.
+template <class T, std::size_t N>
+static std::array<T, N> parse_numbers(const std::string &text, const char *attr_name) {
+  std::array<T, N> v{};
+  std::stringstream ss(text);
+  for (T &x : v)
+    if (!(ss >> x))
+      throw std::runtime_error("VTI header: " + std::string(attr_name) + "=\"" + text +
+                               "\" must hold " + std::to_string(N) + " numbers");
+  return v;
 }
 
 SDFData SDFReader::read_vti(const std::string &filename) {
@@ -76,20 +90,23 @@ SDFData SDFReader::read_vti(const std::string &filename) {
   if (extent_str.empty())
     throw std::runtime_error("Could not find WholeExtent in VTI header");
 
-  int x1, x2, y1, y2, z1, z2;
-  std::stringstream ss_ext(extent_str);
-  ss_ext >> x1 >> x2 >> y1 >> y2 >> z1 >> z2;
-  data.resolution = {x2 - x1 + 1, y2 - y1 + 1, z2 - z1 + 1};
+  const auto ext = parse_numbers<int, 6>(extent_str, "WholeExtent");
+  for (int a = 0; a < 3; ++a) {
+    if (ext[2 * a + 1] < ext[2 * a])
+      throw std::runtime_error("VTI header: WholeExtent=\"" + extent_str + "\" is empty");
+    data.resolution[a] = ext[2 * a + 1] - ext[2 * a] + 1;
+  }
 
-  // Parse Origin
+  // Parse Origin (VTK's default when absent: 0 0 0)
   std::string origin_str = get_attribute_value(header, "Origin");
-  std::stringstream ss_org(origin_str);
-  ss_org >> data.origin[0] >> data.origin[1] >> data.origin[2];
+  if (!origin_str.empty())
+    data.origin = parse_numbers<float, 3>(origin_str, "Origin");
 
   // Parse Spacing
   std::string spacing_str = get_attribute_value(header, "Spacing");
-  std::stringstream ss_spc(spacing_str);
-  ss_spc >> data.spacing[0] >> data.spacing[1] >> data.spacing[2];
+  if (spacing_str.empty())
+    throw std::runtime_error("Could not find Spacing in VTI header");
+  data.spacing = parse_numbers<float, 3>(spacing_str, "Spacing");
 
   // Find binary data start
   // Look for "<AppendedData encoding=\"raw\">"

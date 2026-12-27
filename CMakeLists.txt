@@ -153,6 +153,9 @@ if(PECLET_PNM_BUILD_TESTS)
     add_subdirectory(tests/kokkos_mpi)
   endif()
   # Python binding tests run against the module staged in this build tree (PYTHONPATH=<build>).
+  add_test(NAME pnm_python_vti_header
+           COMMAND "${Python_EXECUTABLE}" -m pytest -q
+                   "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_vti_header.py")
   add_test(NAME pnm_python_smoke
            COMMAND "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_smoke.py")
   # labels= entry (docs/network_solve.md): pnm's own ascent labels reproduce the
