@@ -634,10 +634,10 @@ struct NetworkRowsOut {
   /// Distances of the row tests that read float sums to their thresholds (counters["margins"]):
   /// read beside each test, never part of it; +inf when no row takes the test.
   struct Margins {
-    double lam2 = std::numeric_limits<double>::infinity();  ///< |lambda_2/h_min^2 - 1/3|, 4/5
-    double half = std::numeric_limits<double>::infinity();  ///< |frac(d/L) - 1/2|, rowLabels
-    double nv_wt = std::numeric_limits<double>::infinity();       ///< nv/Wt, voxelForm's n test
-    double nv_wt_log = std::numeric_limits<double>::infinity();   ///< |log10(nv/Wt) + 12|
+    double lam2 = std::numeric_limits<double>::infinity();       ///< |lambda_2/h_min^2 - 1/3|, 4/5
+    double half = std::numeric_limits<double>::infinity();       ///< |frac(d/L) - 1/2|, rowLabels
+    double nv_wt = std::numeric_limits<double>::infinity();      ///< nv/Wt, voxelForm's n test
+    double nv_wt_log = std::numeric_limits<double>::infinity();  ///< |log10(nv/Wt) + 12|
   } margins;
 };
 

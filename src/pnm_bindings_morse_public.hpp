@@ -457,8 +457,8 @@ static void networkPublic(pm::NetworkRowsOut&& o, const pm::PatchesOut& po,
 /// map_half: |frac(d/L) - 1/2| over P10's image and map decisions on the P7 centroids; nv_wt: nv/Wt
 /// of voxelForm's n test (threshold 1e-12) and nv_wt_log10: |log10(nv/Wt) + 12|; ovl_h: P8's G-OVL
 /// verdict E <= nv - 2 h_max as |window_ovl_margin + 2 h_max| / h_max over the finite margins.
-static void marginsPublic(const pm::NetworkRowsOut::Margins& m, const pm::RaysOut& ro,
-                          double h_max, nb::dict& cnt) {
+static void marginsPublic(const pm::NetworkRowsOut::Margins& m, const pm::RaysOut& ro, double h_max,
+                          nb::dict& cnt) {
   const double nan = std::numeric_limits<double>::quiet_NaN();
   auto val = [&](double x) { return std::isinf(x) ? nan : x; };
   double ovl = std::numeric_limits<double>::infinity();

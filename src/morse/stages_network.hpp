@@ -344,7 +344,8 @@ static void rowLabels(const std::vector<long>& ks, long Ag, const std::vector<st
         if (j == 0)
           rA0[a] = rA;
         I2 |= std::nearbyint((cz(k, a) - ref[a]) / Lb) != rA - rA0[a];
-        gap = std::min({gap, halfGap((cz(k, a) - Xs(Ag, a)) / Lb), halfGap((cz(k, a) - ref[a]) / Lb)});
+        gap = std::min(
+            {gap, halfGap((cz(k, a) - Xs(Ag, a)) / Lb), halfGap((cz(k, a) - ref[a]) / Lb)});
         if (PR[s7].delta[0][a] || PR[s7].delta[1][a])
           I1 = true;
       }
