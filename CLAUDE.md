@@ -208,6 +208,13 @@ OpenMP); seg ids, radii and connections are bitwise everywhere. The single-rank 
 deliberately Jacobi (double-buffered) — deterministic AND what the distributed flood matches
 sweep-for-sweep; don't "optimize" it back to in-place.
 
+## Code health: run the ratchet before you commit source
+`git fetch && .codehealth/ratchet.sh` (one line; exit 0 = pass). On the files your change touches it fails on a new
+very large ("brain") function, a new file smell, or a rise of the code-health debt in any zone. Repair it in the
+same change (split into named stages; in a kernel move the body whole, never reorder arithmetic). Never suppress,
+never re-baseline, never edit `.codehealth/config.toml` to pass. An exception is an entry in
+`.codehealth/exceptions.toml` in the same change, with its reason and who approved it. Details: `.codehealth/README.md`.
+
 ## Conventions
 
 - SDF sign: **negative inside solid**, positive in the pore space (suite-wide).
