@@ -13,4 +13,10 @@
 #   reason = "one sentence a reader accepts"
 #   approved = "Desk card flow-scalar-land, 2027-01-04"   # card id, or owner session + date; never empty
 #
-# No entries yet.
+[[exception]]
+id = "2026-12-pnm-undo-accounting"
+kind = "debt"
+zone = "device"
+max_rise = 7.0
+reason = "undo of c5e590a's accounting-only value structs (audit GAMING_AUDIT_2026-12-22): throatFlux takes its 25 plain arguments again, so the 6.5 units that fell by packing come back (params +2.5, lambda captures +4.5)"
+approved = "Desk card health-accounting-undo, 2026-12-30"
