@@ -871,11 +871,8 @@ inline NetworkFlow extract_network_flow_k(
   Kokkos::View<double*, Mem> Cx("nf::Cx", nt), Cy("nf::Cy", nt), Cz("nf::Cz", nt);
   Kokkos::View<double*, Mem> ext("nf::ext", kn::kThroatExt * nt), rins("nf::rins", nt);
   Kokkos::deep_copy(rins, -Kokkos::Experimental::infinity_v<double>);
-  const kn::PoreAnchors<decltype(anc.xD), Kokkos::View<int*, Mem>> ancD{anc.xD, anc.yD, anc.zD,
-                                                                        pkD};
-  const kn::ThroatAccumulators<decltype(Q)> fluxAcc{Q, A, Cx, Cy, Cz, resid, ext, rins};
-  kn::throatFlux(space, geo, flowLab, sdf, macD, openD, faceLabs, slotsD, ancD, foff, tstat, origin,
-                 spacing, resolution, fluxAcc);
+  kn::throatFlux(space, geo, flowLab, sdf, macD, openD, faceLabs, slotsD, anc.xD, anc.yD, anc.zD,
+                 pkD, foff, tstat, origin, spacing, resolution, Q, A, Cx, Cy, Cz, resid, ext, rins);
   std::vector<double> hcx = downloadN(Cx, nt), hcy = downloadN(Cy, nt), hcz = downloadN(Cz, nt);
   const kn::CoordColumns tcen{hcx, hcy, hcz};
   {
